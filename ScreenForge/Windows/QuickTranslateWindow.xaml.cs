@@ -10,6 +10,9 @@ using ScreenForge.Translate;
 
 namespace ScreenForge.Windows;
 
+/// <summary>Üst çubuk açılmadan bitmiş bir metin çevirisi.</summary>
+public readonly record struct QuickTranslatePrepared(string Text, string SourceLang, string TargetLang);
+
 public partial class QuickTranslateWindow : Window
 {
     [DllImport("user32.dll")]
@@ -28,18 +31,18 @@ public partial class QuickTranslateWindow : Window
     private static extern uint GetCurrentThreadId();
 
     private readonly AppSettings _settings;
-    private readonly GoogleTextTranslateClient _client = new();
     private readonly DispatcherTimer _debounce;
     private readonly DispatcherTimer _copyReset;
     private CancellationTokenSource? _cts;
     private int _requestId;
     private string _lastCopied = "";
     private bool _closing;
+    private bool _holdInput;
 
     /// <summary>Pencere gerçekten odağı alana kadar dışarı-tık kapatması beklemede kalır.</summary>
     private bool _canAutoClose;
 
-    public QuickTranslateWindow(AppSettings settings, string? seedText = null)
+    public QuickTranslateWindow(AppSettings settings, string? seedText = null, QuickTranslatePrepared? prepared = null)
     {
         _settings = settings;
         InitializeComponent();
@@ -59,7 +62,12 @@ public partial class QuickTranslateWindow : Window
         };
 
         // Metin _debounce kurulduktan sonra yazılmalı; TextChanged zamanlayıcıya dokunuyor.
-        if (!string.IsNullOrWhiteSpace(seedText))
+        if (prepared != null && !string.IsNullOrWhiteSpace(seedText))
+        {
+            SetInputWithoutTranslate(seedText);
+            ShowPrepared(prepared.Value);
+        }
+        else if (!string.IsNullOrWhiteSpace(seedText))
             TxtInput.Text = seedText;
 
         Loaded += (_, _) =>
@@ -142,6 +150,52 @@ public partial class QuickTranslateWindow : Window
         FocusExisting();
     }
 
+    /// <summary>Çevirisi bitmiş metni kutuya ve sonuca yazar; yeniden istek atmaz.</summary>
+    internal void ShowIncomingTranslation(string? text, QuickTranslatePrepared prepared)
+    {
+        if (!string.IsNullOrWhiteSpace(text))
+            SetInputWithoutTranslate(text);
+        ShowPrepared(prepared);
+        FocusExisting();
+    }
+
+    /// <summary>Ana dil / çift dil kuralıyla çevirir. Pencere gerekmez.</summary>
+    internal static async Task<QuickTranslatePrepared?> PrepareAsync(
+        AppSettings settings, string text, CancellationToken cancellationToken = default)
+    {
+        text = text.Trim();
+        if (text.Length == 0)
+            return null;
+
+        string native = string.IsNullOrWhiteSpace(settings.TranslateNativeLanguage)
+            ? "en" : settings.TranslateNativeLanguage.Trim();
+        string pair = string.IsNullOrWhiteSpace(settings.TranslatePairLanguage)
+            ? TranslateLanguageDefaults.DefaultPair(native)
+            : settings.TranslatePairLanguage.Trim();
+
+        var client = new GoogleTextTranslateClient();
+        var first = await client.TranslateAsync(text, native, cancellationToken).ConfigureAwait(false);
+        if (first == null || cancellationToken.IsCancellationRequested)
+            return null;
+
+        TranslateResult shown = first.Value;
+        string shownTarget = native;
+        if (TranslateLanguageRouter.ShouldTranslateToPair(native, first.Value.SourceLang, text, first.Value.Text)
+            && !string.Equals(pair, native, StringComparison.OrdinalIgnoreCase))
+        {
+            var second = await client.TranslateAsync(text, pair, cancellationToken).ConfigureAwait(false);
+            if (cancellationToken.IsCancellationRequested)
+                return null;
+            if (second != null)
+            {
+                shown = second.Value;
+                shownTarget = pair;
+            }
+        }
+
+        return new QuickTranslatePrepared(shown.Text, shown.SourceLang, shownTarget);
+    }
+
     private void PlaceOnCursorMonitor()
     {
         var screen = System.Windows.Forms.Screen.FromPoint(System.Windows.Forms.Control.MousePosition);
@@ -193,6 +247,9 @@ public partial class QuickTranslateWindow : Window
             ? Visibility.Visible
             : Visibility.Collapsed;
 
+        if (_holdInput)
+            return;
+
         _debounce?.Stop();
         _cts?.Cancel();
         ShowCopyGlyph(copied: false);
@@ -231,6 +288,36 @@ public partial class QuickTranslateWindow : Window
         }
     }
 
+    private void SetInputWithoutTranslate(string text)
+    {
+        _debounce.Stop();
+        _cts?.Cancel();
+        _requestId++;
+        _holdInput = true;
+        try
+        {
+            TxtInput.Text = text;
+            TxtInput.CaretIndex = TxtInput.Text.Length;
+        }
+        finally
+        {
+            _holdInput = false;
+        }
+    }
+
+    private void ShowPrepared(QuickTranslatePrepared prepared)
+    {
+        bool knownSrc = !string.IsNullOrWhiteSpace(prepared.SourceLang);
+        LangBadge.Visibility = knownSrc ? Visibility.Visible : Visibility.Collapsed;
+        if (knownSrc)
+            TxtLangs.Text = $"{prepared.SourceLang} → {prepared.TargetLang}";
+        TxtResult.Text = prepared.Text.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "\r\n");
+        TxtStatus.Text = "";
+        ResultHost.Visibility = Visibility.Visible;
+        ShowCopyGlyph(copied: prepared.Text == _lastCopied);
+        BtnCopy.IsEnabled = true;
+    }
+
     /// <summary>Kopyalama geri bildirimi metin yerine ikonla verilir.</summary>
     private void ShowCopyGlyph(bool copied)
     {
@@ -252,12 +339,6 @@ public partial class QuickTranslateWindow : Window
         if (text.Length == 0)
             return;
 
-        string native = string.IsNullOrWhiteSpace(_settings.TranslateNativeLanguage)
-            ? "en" : _settings.TranslateNativeLanguage.Trim();
-        string pair = string.IsNullOrWhiteSpace(_settings.TranslatePairLanguage)
-            ? TranslateLanguageDefaults.DefaultPair(native)
-            : _settings.TranslatePairLanguage.Trim();
-
         _cts?.Cancel();
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
@@ -269,39 +350,18 @@ public partial class QuickTranslateWindow : Window
         BtnCopy.IsEnabled = false;
         try
         {
-            var first = await _client.TranslateAsync(text, native, ct).ConfigureAwait(true);
+            var prepared = await PrepareAsync(_settings, text, ct).ConfigureAwait(true);
             if (id != _requestId || ct.IsCancellationRequested || !IsVisible)
                 return;
 
-            if (first == null)
+            if (prepared == null)
             {
                 TxtResult.Text = "";
                 TxtStatus.Text = "Çeviri başarısız";
                 return;
             }
 
-            TranslateResult shown = first.Value;
-            string shownTarget = native;
-            if (TranslateLanguageRouter.ShouldTranslateToPair(native, first.Value.SourceLang, text, first.Value.Text)
-                && !string.Equals(pair, native, StringComparison.OrdinalIgnoreCase))
-            {
-                var second = await _client.TranslateAsync(text, pair, ct).ConfigureAwait(true);
-                if (id != _requestId || ct.IsCancellationRequested || !IsVisible)
-                    return;
-                if (second != null)
-                {
-                    shown = second.Value;
-                    shownTarget = pair;
-                }
-            }
-            bool knownSrc = !string.IsNullOrWhiteSpace(shown.SourceLang);
-            LangBadge.Visibility = knownSrc ? Visibility.Visible : Visibility.Collapsed;
-            if (knownSrc)
-                TxtLangs.Text = $"{shown.SourceLang} → {shownTarget}";
-            TxtResult.Text = shown.Text.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "\r\n");
-            TxtStatus.Text = "";
-            ShowCopyGlyph(copied: shown.Text == _lastCopied);
-            BtnCopy.IsEnabled = true;
+            ShowPrepared(prepared.Value);
         }
         catch (OperationCanceledException)
         {

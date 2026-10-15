@@ -326,15 +326,24 @@ public partial class App : Application
             selected = null;
         }
 
+        ShowQuickTranslate(selected);
+    }
+
+    /// <summary>Üst çubuktaki hızlı çeviriyi açar ve verilen metni kutuya yazar.</summary>
+    internal void ShowQuickTranslate(string? text, Windows.QuickTranslatePrepared? prepared = null)
+    {
         try
         {
             if (_quickTranslate != null)
             {
-                _quickTranslate.UseIncomingText(selected);
+                if (prepared != null)
+                    _quickTranslate.ShowIncomingTranslation(text, prepared.Value);
+                else
+                    _quickTranslate.UseIncomingText(text);
                 return;
             }
 
-            _quickTranslate = new Windows.QuickTranslateWindow(Settings, selected);
+            _quickTranslate = new Windows.QuickTranslateWindow(Settings, text, prepared);
             _quickTranslate.Closed += (_, _) => _quickTranslate = null;
             _quickTranslate.Show();
             _quickTranslate.Activate();

@@ -39,6 +39,30 @@ public sealed class QuickTranslateWindowTests
     }
 
     [Fact]
+    public void Constructor_WithPreparedTranslation_ShowsResultImmediately()
+    {
+        WpfRunner.Run(() =>
+        {
+            var prepared = new QuickTranslatePrepared("Hello world", "tr", "en");
+            var window = new QuickTranslateWindow(new AppSettings(), "Merhaba dünya", prepared);
+
+            var input = (TextBox)window.FindName("TxtInput")!;
+            var result = (TextBox)window.FindName("TxtResult")!;
+            var status = (TextBlock)window.FindName("TxtStatus")!;
+            var langs = (TextBlock)window.FindName("TxtLangs")!;
+            var host = (System.Windows.Controls.Border)window.FindName("ResultHost")!;
+
+            Assert.Equal("Merhaba dünya", input.Text);
+            Assert.Equal("Hello world", result.Text);
+            Assert.Equal("", status.Text);
+            Assert.Equal("tr → en", langs.Text);
+            Assert.Equal(Visibility.Visible, host.Visibility);
+
+            window.Close();
+        });
+    }
+
+    [Fact]
     public void CopyButton_UsesIconInsteadOfLabel()
     {
         WpfRunner.Run(() =>

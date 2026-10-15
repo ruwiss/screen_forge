@@ -107,6 +107,8 @@ public partial class CaptureOverlayWindow : Window
     private WpfPoint _selMoveGrab;
     private FrameworkElement? _translateSplit;
     private VisualTranslatePickerPopup? _translateMenu;
+    private FrameworkElement? _textSplit;
+    private TextExtractPickerPopup? _textMenu;
 
     private readonly Dictionary<EditorTool, ToggleButton> _toolButtons = new();
     private bool _toolbarDragging;
@@ -1730,6 +1732,8 @@ public partial class CaptureOverlayWindow : Window
         ToolActionStack.Children.Clear();
         ExportActionStack.Children.Clear();
         _recorderButton = null;
+        _textSplit = null;
+        _textMenu?.Close();
         if (_mode is CaptureMode.Region or CaptureMode.FullScreen
             && (_settings.Gif.Enabled || _settings.Video.Enabled))
         {
@@ -1745,9 +1749,8 @@ public partial class CaptureOverlayWindow : Window
         {
             _translateSplit = MakeTranslateSplit(() => _ = DoTranslateAsync(null));
             ToolActionStack.Children.Add(_translateSplit);
-            ToolActionStack.Children.Add(MakeCmd("IconOcr", "Metin",
-                "Seçili alandaki yazıyı panoya kopyala",
-                () => _ = DoExtractTextAsync()));
+            _textSplit = MakeTextSplit(() => _ = DoExtractTextAsync(TextExtractKind.Copy));
+            ToolActionStack.Children.Add(_textSplit);
         }
         _reverseSearchButton = MakeCmd("IconSearch", "Tersten Ara",
             "Yandex Görseller veya Google Lens (varsayılan tarayıcı)",
@@ -2397,8 +2400,11 @@ public partial class CaptureOverlayWindow : Window
         }
     }
 
-    private async Task DoExtractTextAsync()
+    private enum TextExtractKind { Copy, Translate }
+
+    private async Task DoExtractTextAsync(TextExtractKind kind)
     {
+        _textMenu?.Close();
         if (_ocrBusy || _translateBusy || _phase != Phase.Edit) return;
         if (_mode == CaptureMode.Free)
         {
@@ -2429,7 +2435,7 @@ public partial class CaptureOverlayWindow : Window
             Hide();
             Close();
             toast.Activate();
-            _ = FinishExtractTextAsync(toast, pngBytes, imgW, imgH);
+            _ = FinishExtractTextAsync(toast, pngBytes, imgW, imgH, kind);
         }
         catch (Exception ex)
         {
@@ -2438,20 +2444,49 @@ public partial class CaptureOverlayWindow : Window
         }
     }
 
-    private static async Task FinishExtractTextAsync(StatusToastWindow toast, byte[] pngBytes, int imgW, int imgH)
+    private static async Task FinishExtractTextAsync(
+        StatusToastWindow toast, byte[] pngBytes, int imgW, int imgH, TextExtractKind kind)
     {
         try
         {
             using var lens = new GoogleLensClient();
             var result = await lens.ExtractTextAsync(pngBytes, imgW, imgH).ConfigureAwait(false);
+            string text = (result.OcrText ?? "").Trim();
+            if (string.IsNullOrEmpty(text))
+            {
+                await RunOnToastAsync(toast, () => toast.ShowResult("Bu alanda metin yok")).ConfigureAwait(false);
+                return;
+            }
+
+            if (kind == TextExtractKind.Translate)
+            {
+                await RunOnToastAsync(toast, () => toast.ShowBusy("Çevriliyor…")).ConfigureAwait(false);
+                QuickTranslatePrepared? prepared = null;
+                try
+                {
+                    prepared = await QuickTranslateWindow.PrepareAsync(App.Settings, text).ConfigureAwait(false);
+                }
+                catch
+                {
+                    prepared = null;
+                }
+
+                await RunOnToastAsync(toast, () =>
+                {
+                    if (Application.Current is not App app)
+                    {
+                        toast.ShowResult("Çeviri açılamadı");
+                        return;
+                    }
+
+                    toast.Close();
+                    app.ShowQuickTranslate(text, prepared);
+                }).ConfigureAwait(false);
+                return;
+            }
+
             await RunOnToastAsync(toast, () =>
             {
-                string text = (result.OcrText ?? "").Trim();
-                if (string.IsNullOrEmpty(text))
-                {
-                    toast.ShowResult("Bu alanda metin yok");
-                    return;
-                }
                 Clipboard.SetText(text);
                 toast.ShowResult("Metin kopyalandı");
             }).ConfigureAwait(false);
@@ -3148,6 +3183,59 @@ public partial class CaptureOverlayWindow : Window
         return split;
     }
 
+    private FrameworkElement MakeTextSplit(Action onClick)
+    {
+        var main = MakeCmd("IconOcr", "Metin", "Seçili alandaki yazıyı panoya kopyala", onClick);
+        var chevron = new Button
+        {
+            Cursor = Cursors.Hand,
+            Width = 22,
+            Height = 34,
+            Margin = new Thickness(0, 0, 1, 0),
+            Padding = new Thickness(0),
+            Background = System.Windows.Media.Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Style = TryFindResource("ActionChip") as Style,
+            ToolTip = "Metni kopyala veya çevir",
+        };
+        chevron.Content = new System.Windows.Shapes.Path
+        {
+            Data = Geometry.Parse("M4 7 L8 11 L12 7"),
+            Stroke = System.Windows.Media.Brushes.White,
+            StrokeThickness = 1.6,
+            Width = 10,
+            Height = 10,
+            Stretch = Stretch.Uniform,
+            HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            StrokeLineJoin = PenLineJoin.Round,
+        };
+        chevron.Click += (_, _) => ToggleTextExtractMenu();
+        var split = new StackPanel { Orientation = Orientation.Horizontal };
+        split.Children.Add(main);
+        split.Children.Add(chevron);
+        return split;
+    }
+
+    private void ToggleTextExtractMenu()
+    {
+        if (_textMenu?.IsOpen == true)
+        {
+            _textMenu.Close();
+            return;
+        }
+        if (_textSplit == null || _ocrBusy || _translateBusy) return;
+        _translateMenu?.Close();
+        _textMenu = new TextExtractPickerPopup(
+            _textSplit,
+            this,
+            onCopy: () => _ = DoExtractTextAsync(TextExtractKind.Copy),
+            onTranslate: () => _ = DoExtractTextAsync(TextExtractKind.Translate));
+        _textMenu.Open();
+    }
+
     private void ToggleVisualTranslateMenu()
     {
         if (_translateMenu?.IsOpen == true)
@@ -3156,6 +3244,7 @@ public partial class CaptureOverlayWindow : Window
             return;
         }
         if (_translateSplit == null || _translateBusy) return;
+        _textMenu?.Close();
         string active = VisualTranslateRecents.ActiveCode(_settings);
         _translateMenu = new VisualTranslatePickerPopup(
             _translateSplit,
