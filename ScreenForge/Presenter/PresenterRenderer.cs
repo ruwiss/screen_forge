@@ -35,6 +35,11 @@ public sealed class PresenterRenderer
 
     private readonly List<IPresenterUndoAction> _actions = [];
     private FreehandItem? _snappedFrom;
+    private SKPoint _spotCursor;
+    private bool _spotLatched;
+
+    private const float SpotlightEase = 0.42f;
+    private const float SpotlightSettle = 0.01f;
 
     public PresenterTool Tool { get; set; }
     public bool Spotlight { get; set; }
@@ -240,22 +245,59 @@ public sealed class PresenterRenderer
         arrow.SyncBounds();
     }
 
-    public bool Tick(PresenterSettings settings)
+    public bool Tick(PresenterSettings settings) => TickAt(settings, Environment.TickCount64);
+
+    /// <summary>
+    /// Lazer sönmesi veya spot miktarı/imleci değişirken true. Seçili araç ve durgun mürekkep kirli değildir.
+    /// </summary>
+    internal bool TickAt(PresenterSettings settings, long nowMs)
     {
-        long now = Environment.TickCount64;
         bool dirty = false;
         for (int i = _lasers.Count - 1; i >= 0; i--)
         {
-            if (_lasers[i].IsExpired(now, settings.LaserFadeMs) || _lasers[i].IsEmpty)
+            if (_lasers[i].IsExpired(nowMs, settings.LaserFadeMs) || _lasers[i].IsEmpty)
             {
                 _lasers.RemoveAt(i);
                 dirty = true;
             }
             else dirty = true;
         }
-        if (_liveLaser != null) dirty = true;
-        if (Spotlight || SpotlightAmount > 0.01f) dirty = true;
+
+        float beforeSpot = SpotlightAmount;
+        SpotlightAmount = StepSpotlight(SpotlightAmount, Spotlight);
+        if (SpotlightAmount != beforeSpot)
+            dirty = true;
+
+        // Spot deliği imleci izler; durgun imleçte yeniden basılmaz.
+        if (SpotlightAmount > SpotlightSettle && SpotCursorMoved())
+            dirty = true;
+        else if (SpotlightAmount <= SpotlightSettle)
+            LatchSpotCursor();
+
         return dirty;
+    }
+
+    internal static float StepSpotlight(float amount, bool on)
+    {
+        float target = on ? 1f : 0f;
+        if (amount == target) return amount;
+        float next = amount + (target - amount) * SpotlightEase;
+        if (MathF.Abs(next - target) < SpotlightSettle)
+            return target;
+        return next;
+    }
+
+    private bool SpotCursorMoved()
+    {
+        bool moved = !_spotLatched || _spotCursor.X != Cursor.X || _spotCursor.Y != Cursor.Y;
+        LatchSpotCursor();
+        return moved;
+    }
+
+    private void LatchSpotCursor()
+    {
+        _spotCursor = Cursor;
+        _spotLatched = true;
     }
 
     public void Render(SKCanvas canvas, int width, int height, PresenterSettings settings)

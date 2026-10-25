@@ -66,9 +66,24 @@ public sealed class InteractiveCanvas : SKElement
 
     public event Action? ToolChanged;
     public event Action? SelectionChanged;
-    public event Action? ItemMoved;   // sürükleme/resize sırasında her frame
+    public event Action? ItemMoved;   // sürükleme/resize: kare başına bir kez
     public event Action<TextItem>? TextEditRequested;
     public event Action<ImageItem>? CropRequested;
+
+    /// <summary>
+    /// Çizim ve isabet için öğe ofseti. null ise 0 — ekran alıntısı tuvali değişmez.
+    /// </summary>
+    public Func<SceneItem, SKPoint>? ItemOffset { get; set; }
+
+    /// <summary>
+    /// true ise bırakılan taşıma geometriye yazılmaz; delta <see cref="OffsetMoveCommitted"/> ile bildirilir.
+    /// </summary>
+    public Func<SceneItem, bool>? MoveUsesOffset { get; set; }
+
+    public event Action<SceneItem, SKPoint>? OffsetMoveCommitted;
+
+    /// <summary>Ofset taşımaları bırakılınca bir kez. Geometri geri alınmış, deltalar bildirilmiştir.</summary>
+    public event Action? OffsetMovesCompleted;
 
     // Crop modu (tekil resim kırpma)
     private ImageItem? _cropTarget;
@@ -203,14 +218,38 @@ public sealed class InteractiveCanvas : SKElement
 
     // Frame limiter: dirty flag + CompositionTarget.Rendering → monitör refresh'e sync
     private bool _dirty;
+    private bool _itemMovedNote;
 
     private new void InvalidateVisual()
     {
         _dirty = true;
     }
 
+    private bool _itemMovedQueued;
+
+    private void NoteItemMoved()
+    {
+        _itemMovedNote = true;
+        if (_itemMovedQueued)
+            return;
+        _itemMovedQueued = true;
+        Dispatcher.BeginInvoke(() =>
+        {
+            _itemMovedQueued = false;
+            PublishItemMoved();
+        }, System.Windows.Threading.DispatcherPriority.Render);
+    }
+
+    private void PublishItemMoved()
+    {
+        if (!_itemMovedNote) return;
+        _itemMovedNote = false;
+        ItemMoved?.Invoke();
+    }
+
     private void OnRenderingTick(object? sender, EventArgs e)
     {
+        PublishItemMoved();
         if (_dirty) { _dirty = false; base.InvalidateVisual(); }
     }
 
@@ -252,6 +291,7 @@ public sealed class InteractiveCanvas : SKElement
         Scene = scene;
         Scene.Changed += OnSceneChanged;
         Scene.SelectionRestore += OnSelectionRestore;
+        InvalidateSceneLayer();
 
         InvalidateVisual();
     }
@@ -266,6 +306,8 @@ public sealed class InteractiveCanvas : SKElement
         System.Windows.Media.CompositionTarget.Rendering -= OnRenderingTick;
         Scene.Changed -= OnSceneChanged;
         Scene.SelectionRestore -= OnSelectionRestore;
+        _itemMovedNote = false;
+        InvalidateSceneLayer();
     }
 
     // Pencere kapanınca event'i temizle (aksi halde her zaman ateşlenir)
@@ -282,6 +324,7 @@ public sealed class InteractiveCanvas : SKElement
         _dpiScale = newDpi.DpiScaleX;
         _dpiScaleCached = true;
         _lastPaintScale = -1f; // scale bağımlı paint'leri yeniden oluştur
+        InvalidateSceneLayer();
     }
 
     // ===================== Çizim =====================
@@ -307,22 +350,18 @@ public sealed class InteractiveCanvas : SKElement
     {
         var canvas = e.Surface.Canvas;
 
-        // Katman olarak kullanıldığında alttaki görüntü görünmeye devam etmeli.
-        canvas.Clear(TransparentBackground ? SKColors.Transparent : new SKColor(0x16, 0x1A, 0x22));
-
-        // Tuvali pencereye sığacak şekilde ölçekle + ortala
         _paintPxW = e.Info.Width;
         _paintPxH = e.Info.Height;
         var (scale, offset) = ComputeTransform(e.Info.Width, e.Info.Height);
         EnsureScalePaints(scale);
+
+        DrawSettledScene(canvas, e.Info, scale, offset);
+
         canvas.Save();
         canvas.Translate(offset.X, offset.Y);
         canvas.Scale(scale);
 
-        // Paint yolu blur pişirmez — yalnızca DrawImage (ImageItem gibi).
-        SceneRenderer.RenderContent(canvas, Scene);
-
-        // Taslak (oluşturulan) öğe
+        // Taslak katmanda yok; her kare üstüne çizilir.
         _draftItem?.Render(canvas);
 
         if (IsCropping)
@@ -338,12 +377,12 @@ public sealed class InteractiveCanvas : SKElement
             // Çoklu seçim: her öğenin ince çerçevesi + birleşik kutu tutamaçları
             if (Selection.Count > 1)
             {
-                foreach (var it in Selection) DrawItemOutline(canvas, it.Bounds, scale);
-                DrawHandles(canvas, SelectionBounds(), scale);
+                foreach (var it in Selection) DrawItemOutline(canvas, ShiftedBounds(it), scale);
+                DrawHandles(canvas, ShiftedSelectionBounds(), scale);
             }
             else if (SelectedItem != null)
             {
-                DrawSelection(canvas, SelectedItem, scale);
+                DrawSelectionShifted(canvas, SelectedItem, scale);
             }
 
             // Marquee (sürükle-kutu)
@@ -355,12 +394,12 @@ public sealed class InteractiveCanvas : SKElement
             // Sticky soft-select: tam tutamaçlar (resize/rotate/move) — yeni çizim boş alandan.
             if (Selection.Count > 1)
             {
-                foreach (var it in Selection) DrawItemOutline(canvas, it.Bounds, scale);
-                DrawHandles(canvas, SelectionBounds(), scale);
+                foreach (var it in Selection) DrawItemOutline(canvas, ShiftedBounds(it), scale);
+                DrawHandles(canvas, ShiftedSelectionBounds(), scale);
             }
             else
             {
-                DrawSelection(canvas, SelectedItem, scale);
+                DrawSelectionShifted(canvas, SelectedItem, scale);
             }
         }
 
@@ -614,7 +653,7 @@ public sealed class InteractiveCanvas : SKElement
         // Çift tık: metin düzenle / resim crop
         if (e.ClickCount == 2 && !_sceneCropping)
         {
-            var dhit = Scene.HitTest(p);
+            var dhit = HitScene(p);
             if (dhit is TextItem dt) { SetSelection(dt); TextEditRequested?.Invoke(dt); return; }
             if (dhit is ImageItem dimg) { SetSelection(dimg); CropRequested?.Invoke(dimg); return; }
         }
@@ -684,12 +723,12 @@ public sealed class InteractiveCanvas : SKElement
                     return;
                 }
             }
-            else if (TryBeginSingleSelectionEdit(p))
+            else if (SelectedItem != null && TryBeginSingleSelectionEdit(LocalOf(SelectedItem, p)))
             {
                 return;
             }
 
-            var hit = Scene.HitTest(p);
+            var hit = HitScene(p);
 
             if (ctrl && hit != null)
             {
@@ -728,7 +767,7 @@ public sealed class InteractiveCanvas : SKElement
         }
 
         // Sticky soft-select: tutamaç / gövde → düzenle; boş alan → yeni çizim.
-        if (TryBeginSingleSelectionEdit(p))
+        if (SelectedItem != null && TryBeginSingleSelectionEdit(LocalOf(SelectedItem, p)))
             return;
 
         // Araç ile yeni öğe oluştur
@@ -825,7 +864,8 @@ public sealed class InteractiveCanvas : SKElement
     {
         base.OnMouseMove(e);
         if (!_interacting) { UpdateCursor(ToScene(e.GetPosition(this))); return; }
-        var p = ToScene(e.GetPosition(this));
+        var scenePoint = ToScene(e.GetPosition(this));
+        var p = _activeHandle >= 0 && SelectedItem != null ? LocalOf(SelectedItem, scenePoint) : scenePoint;
 
         if (_sceneCropping && _sceneCropDragging)
         {
@@ -880,7 +920,7 @@ public sealed class InteractiveCanvas : SKElement
             else if (_activeHandle == 8 && SelectedItem is ArrowItem arrowBend)
             {
                 arrowBend.BendPoint = p;
-                ItemMoved?.Invoke();
+                NoteItemMoved();
             }
             else if (_activeHandle == 10 && SelectedItem != null)
             {
@@ -889,7 +929,7 @@ public sealed class InteractiveCanvas : SKElement
                 if ((Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
                     angle = (float)Math.Round(angle / 15.0) * 15f; // Shift = 15° adımlar
                 SelectedItem.Rotation = angle;
-                ItemMoved?.Invoke();
+                NoteItemMoved();
             }
             else if (_activeHandle == 9 && SelectedItem is RectItem rectResize)
             {
@@ -897,7 +937,7 @@ public sealed class InteractiveCanvas : SKElement
                 var corner = new SKPoint(rectResize.Bounds.Right, rectResize.Bounds.Top);
                 float d = SKPoint.Distance(p, corner);
                 rectResize.CornerRadius = Math.Clamp(d / 0.7071f, 0f, maxR);
-                ItemMoved?.Invoke();
+                NoteItemMoved();
             }
             else if (_activeHandle == 9 && SelectedItem is TextItem textResize && textResize.Ribbon)
             {
@@ -905,19 +945,19 @@ public sealed class InteractiveCanvas : SKElement
                 var corner = new SKPoint(textResize.Bounds.Right, textResize.Bounds.Top);
                 float d = SKPoint.Distance(p, corner);
                 textResize.RibbonRadius = Math.Clamp(d / 0.7071f, 0f, maxR);
-                ItemMoved?.Invoke();
+                NoteItemMoved();
             }
             else if (_activeHandle >= 0 && Selection.Count == 1)
             {
                 ResizeSelected(p);
-                ItemMoved?.Invoke();
+                NoteItemMoved();
             }
             else if (_moving && Selection.Count > 0)
             {
                 float dx = p.X - _dragStart.X, dy = p.Y - _dragStart.Y;
                 foreach (var s in Selection) s.Move(dx, dy);
                 _dragStart = p;
-                ItemMoved?.Invoke();
+                NoteItemMoved();
             }
             InvalidateVisual();
             return;
@@ -933,6 +973,7 @@ public sealed class InteractiveCanvas : SKElement
         if (!_interacting) return;
         _interacting = false;
         ReleaseMouseCapture();
+        PublishItemMoved();
         var p = ToScene(e.GetPosition(this));
 
         if (_sceneCropping && _sceneCropDragging)
@@ -954,7 +995,7 @@ public sealed class InteractiveCanvas : SKElement
             // Süzgeç burada da geçerli; görünmeyen öğeler kement seçimine girmemeli.
             var inside = Scene.Items
                 .Where(it => Scene.HitFilter == null || Scene.HitFilter(it))
-                .Where(it => box.Contains(it.Bounds) || box.IntersectsWith(it.Bounds))
+                .Where(it => box.Contains(ShiftedBounds(it)) || box.IntersectsWith(ShiftedBounds(it)))
                 .ToList();
             SetSelection(inside);
             InvalidateVisual();
@@ -989,7 +1030,8 @@ public sealed class InteractiveCanvas : SKElement
             }
             else if (_moving && Selection.Count > 0 && _beforeStates.Count == Selection.Count)
             {
-                CommitGroupModify();
+                if (!TryCommitOffsetMoves())
+                    CommitGroupModify();
             }
             _activeHandle = -1; _moving = false; _beforeState = null; _beforeStates = new();
             return;
@@ -1012,7 +1054,7 @@ public sealed class InteractiveCanvas : SKElement
         }
 
         var p = ToScene(e.GetPosition(this));
-        var hit = Scene.HitTest(p);
+        var hit = HitScene(p);
         if (hit == null) return;
 
         SetSelection(hit);
@@ -1393,6 +1435,8 @@ public sealed class InteractiveCanvas : SKElement
     // aksi halde silinen objenin resize tutamaçları ekranda kalır.
     private void OnSceneChanged()
     {
+        // Bake'den önce düşür; aksi halde katman eski blur pikseli tutar.
+        InvalidateSceneLayer();
         PruneSelection();
         // Sürükleme sırasında asla bake etme — yalnızca commit sonrası (NeedsBake).
         if (!_interacting)
@@ -1723,7 +1767,8 @@ public sealed class InteractiveCanvas : SKElement
         if (SelectedItem != null)
         {
             // Seçili öğe bounds'unun büyük ölçekte dışındaysa pahalı handle testlerini atla
-            var inflated = SelectedItem.Bounds;
+            var local = LocalOf(SelectedItem, p);
+            var inflated = ShiftedBounds(SelectedItem);
             float quickTol = 30f / _scale;
             bool nearItem = p.X >= inflated.Left - quickTol && p.X <= inflated.Right + quickTol
                          && p.Y >= inflated.Top - quickTol && p.Y <= inflated.Bottom + quickTol;
@@ -1732,7 +1777,7 @@ public sealed class InteractiveCanvas : SKElement
             {
                 // Rotation tutamacı (handle 10)
                 float rotTol = 10f / _scale;
-                if (SKPoint.Distance(p, RotationHandlePos(SelectedItem, _scale)) <= rotTol)
+                if (SKPoint.Distance(local, RotationHandlePos(SelectedItem, _scale)) <= rotTol)
                 { SetCursor(Cursors.Hand); return; }
 
                 // Corner radius tutamacı (handle 9)
@@ -1743,12 +1788,12 @@ public sealed class InteractiveCanvas : SKElement
                 {
                     float crTol = 11f / _scale;
                     var crPt = CornerRadiusHandlePoint(crB, _scale);
-                    if (SKPoint.Distance(p, crPt) <= crTol) { SetCursor(Cursors.SizeAll); return; }
+                    if (SKPoint.Distance(local, crPt) <= crTol) { SetCursor(Cursors.SizeAll); return; }
                 }
 
-                int h = HitHandle(p);
+                int h = HitHandle(local);
                 if (h >= 0) { SetCursor(h is 0 or 4 ? Cursors.SizeNWSE : h is 2 or 6 ? Cursors.SizeNESW : h is 1 or 5 ? Cursors.SizeNS : Cursors.SizeWE); return; }
-                if (SelectedItem.Bounds.Contains(p.X, p.Y) || SelectedItem.HitTest(p))
+                if (SelectedItem.Bounds.Contains(local.X, local.Y) || SelectedItem.HitTest(local))
                 { SetCursor(Cursors.SizeAll); return; }
             }
         }
@@ -1760,7 +1805,7 @@ public sealed class InteractiveCanvas : SKElement
             return;
         }
 
-        SetCursor(Scene.HitTest(p) != null ? Cursors.SizeAll : Cursors.Arrow);
+        SetCursor(HitScene(p) != null ? Cursors.SizeAll : Cursors.Arrow);
     }
 
     // ===================== Yardımcılar =====================
@@ -1800,4 +1845,357 @@ public sealed class InteractiveCanvas : SKElement
     }
 
     public static string HexFromColor(SKColor c) => $"#{c.Alpha:X2}{c.Red:X2}{c.Green:X2}{c.Blue:X2}";
+
+    // Oturmuş sahne: zemin + sürüklenenin altındaki öğeler. Üsttekiler canlı çizilir
+    // (şeffaf dilim kenar halesi ve z-sırasını bozar).
+    private static readonly SKSamplingOptions LayerBlit = new(SKFilterMode.Nearest);
+    private SKImage? _layer;
+    private int _layerSplit = int.MinValue;
+    private int _layerW, _layerH;
+    private float _layerScale, _layerOffX, _layerOffY;
+    private double _layerDpi;
+    private SKColorType _layerColor;
+    private SKAlphaType _layerAlpha;
+    private int _layerVersion = int.MinValue;
+    private bool _layerTransparent;
+    private SKBitmap? _layerBg;
+    private SKColor _layerBgColor;
+    private float _layerSceneW, _layerSceneH;
+    private SceneItem[]? _layerOrder;
+    private bool[]? _layerVis;
+    private SKBitmap?[]? _layerBlurBmp;
+    private bool[]? _layerBlurDirty;
+
+    private SKColor EditorClearColor() =>
+        TransparentBackground ? SKColors.Transparent : new SKColor(0x16, 0x1A, 0x22);
+
+    private void InvalidateSceneLayer()
+    {
+        _layer?.Dispose();
+        _layer = null;
+        _layerSplit = int.MinValue;
+        _layerOrder = null;
+        _layerVis = null;
+        _layerBlurBmp = null;
+        _layerBlurDirty = null;
+    }
+
+    /// <summary>
+    /// Sürüklenen öğenin z-sırası. -1 = tüm sahne oturmuş.
+    /// Tek tutamaç yalnız birincil öğeyi oynatır; taşıma ve grup boyut tüm seçimi.
+    /// </summary>
+    private int DragSplitIndex()
+    {
+        if (!_interacting || _draftItem != null || _sceneCropping || IsCropping || _marqueeActive)
+            return -1;
+        bool drag = _moving || _groupResize || _activeHandle >= 0;
+        if (!drag || Selection.Count == 0)
+            return -1;
+
+        bool wholeSelection = _moving || _groupResize;
+        var items = Scene.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (wholeSelection)
+            {
+                if (Selection.Contains(items[i]))
+                    return i;
+            }
+            else if (ReferenceEquals(items[i], SelectedItem))
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private void DrawSettledScene(SKCanvas target, SKImageInfo info, float scale, SKPoint offset)
+    {
+        if (ItemOffset != null)
+        {
+            DrawSceneWithItemOffsets(target, scale, offset);
+            return;
+        }
+
+        int split = DragSplitIndex();
+        if (!LayerKeyMatches(info, scale, offset, split))
+            RebuildLayer(info, scale, offset, split);
+
+        if (_layer == null)
+        {
+            DrawSceneDirect(target, scale, offset);
+            return;
+        }
+
+        // Saydam piksel bir önceki kareyi taşımasın.
+        target.Clear(EditorClearColor());
+        target.DrawImage(_layer, 0f, 0f, LayerBlit);
+        if (split < 0)
+            return;
+
+        target.Save();
+        target.Translate(offset.X, offset.Y);
+        target.Scale(scale);
+        var items = Scene.Items;
+        for (int i = split; i < items.Count; i++)
+            SceneRenderer.RenderItem(target, Scene, items[i]);
+        target.Restore();
+    }
+
+    private void DrawSceneWithItemOffsets(SKCanvas target, float scale, SKPoint viewOffset)
+    {
+        target.Clear(EditorClearColor());
+        target.Save();
+        target.Translate(viewOffset.X, viewOffset.Y);
+        target.Scale(scale);
+        SceneRenderer.RenderBackdrop(target, Scene, highQuality: false);
+        foreach (var item in Scene.Items)
+        {
+            var shift = ItemShift(item);
+            target.Save();
+            if (shift.X != 0 || shift.Y != 0)
+                target.Translate(shift.X, shift.Y);
+            SceneRenderer.RenderItem(target, Scene, item);
+            target.Restore();
+        }
+
+        target.Restore();
+    }
+
+    private SKPoint ItemShift(SceneItem item)
+        => ItemOffset == null ? SKPoint.Empty : ItemOffset(item);
+
+    private SKPoint LocalOf(SceneItem item, SKPoint scene)
+    {
+        var shift = ItemShift(item);
+        return new SKPoint(scene.X - shift.X, scene.Y - shift.Y);
+    }
+
+    private SKRect ShiftedBounds(SceneItem item)
+    {
+        var bounds = item.Bounds;
+        var shift = ItemShift(item);
+        if (shift.X == 0 && shift.Y == 0)
+            return bounds;
+        return new SKRect(bounds.Left + shift.X, bounds.Top + shift.Y, bounds.Right + shift.X, bounds.Bottom + shift.Y);
+    }
+
+    private SKRect ShiftedSelectionBounds()
+    {
+        if (Selection.Count == 0)
+            return SKRect.Empty;
+        var rect = ShiftedBounds(Selection[0]);
+        for (int i = 1; i < Selection.Count; i++)
+            rect = SKRect.Union(rect, ShiftedBounds(Selection[i]));
+        return rect;
+    }
+
+    private void DrawSelectionShifted(SKCanvas canvas, SceneItem item, float scale)
+    {
+        var shift = ItemShift(item);
+        canvas.Save();
+        if (shift.X != 0 || shift.Y != 0)
+            canvas.Translate(shift.X, shift.Y);
+        DrawSelection(canvas, item, scale);
+        canvas.Restore();
+    }
+
+    private SceneItem? HitScene(SKPoint scene)
+    {
+        if (ItemOffset == null)
+            return Scene.HitTest(scene);
+
+        for (int i = Scene.Items.Count - 1; i >= 0; i--)
+        {
+            var item = Scene.Items[i];
+            if (Scene.HitFilter != null && !Scene.HitFilter(item))
+                continue;
+            var local = LocalOf(item, scene);
+            if (!item.IntersectsHitAabb(local))
+                continue;
+            if (item.HitTest(local))
+                return item;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Çok kareli taşımayı geometri yerine ofset olarak bırakır.
+    /// true: taşıma bu yolda bitti (geometri geri alındı).
+    /// </summary>
+    private bool TryCommitOffsetMoves()
+    {
+        if (MoveUsesOffset == null || _beforeStates.Count != Selection.Count)
+            return false;
+
+        var keep = new List<SceneItem>();
+        var keepBefore = new List<SceneItem>();
+        bool any = false;
+
+        for (int i = 0; i < Selection.Count; i++)
+        {
+            var item = Selection[i];
+            var before = _beforeStates[i];
+            if (!MoveUsesOffset(item))
+            {
+                keep.Add(item);
+                keepBefore.Add(before);
+                continue;
+            }
+
+            float dx = item.Bounds.Left - before.Bounds.Left;
+            float dy = item.Bounds.Top - before.Bounds.Top;
+            item.RestoreFrom(before);
+            any = true;
+            if (Math.Abs(dx) > 0.01f || Math.Abs(dy) > 0.01f)
+                OffsetMoveCommitted?.Invoke(item, new SKPoint(dx, dy));
+        }
+
+        if (!any)
+            return false;
+
+        _beforeStates = new();
+        if (keep.Count > 0)
+        {
+            var actions = new List<IUndoableAction>();
+            for (int i = 0; i < keep.Count; i++)
+                actions.Add(new ModifyItemAction(keep[i], keepBefore[i], keep[i].Clone()));
+            Scene.Apply(actions.Count == 1 ? actions[0] : new CompositeAction(actions));
+        }
+
+        OffsetMovesCompleted?.Invoke();
+        return true;
+    }
+
+    private void DrawSceneDirect(SKCanvas target, float scale, SKPoint offset)
+    {
+        target.Clear(EditorClearColor());
+        target.Save();
+        target.Translate(offset.X, offset.Y);
+        target.Scale(scale);
+        SceneRenderer.RenderContent(target, Scene);
+        target.Restore();
+    }
+
+    private bool LayerKeyMatches(SKImageInfo info, float scale, SKPoint offset, int split)
+    {
+        if (_layer == null || _layerSplit != split)
+            return false;
+        if (_layerW != info.Width || _layerH != info.Height)
+            return false;
+        if (_layerColor != info.ColorType || _layerAlpha != info.AlphaType)
+            return false;
+        if (_layerScale != scale || _layerOffX != offset.X || _layerOffY != offset.Y)
+            return false;
+        if (_layerDpi != DpiScale || _layerTransparent != TransparentBackground)
+            return false;
+        if (_layerVersion != Scene.ContentVersion)
+            return false;
+        if (!ReferenceEquals(_layerBg, Scene.Background) || _layerBgColor != Scene.BackgroundColor)
+            return false;
+        if (_layerSceneW != Scene.Width || _layerSceneH != Scene.Height)
+            return false;
+
+        var items = Scene.Items;
+        if (_layerOrder == null || _layerVis == null || _layerOrder.Length != items.Count)
+            return false;
+        var filter = Scene.HitFilter;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (!ReferenceEquals(_layerOrder[i], item))
+                return false;
+            bool vis = filter == null || filter(item);
+            if (vis != _layerVis[i])
+                return false;
+            if (item is BlurItem blur)
+            {
+                if (_layerBlurBmp == null || _layerBlurDirty == null)
+                    return false;
+                if (!ReferenceEquals(_layerBlurBmp[i], blur.BakedBitmap))
+                    return false;
+                if (_layerBlurDirty[i] != (blur.NeedsBake || blur.DragPreview))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private void RememberLayerKey(SKImageInfo info, float scale, SKPoint offset, int split)
+    {
+        _layerSplit = split;
+        _layerW = info.Width;
+        _layerH = info.Height;
+        _layerColor = info.ColorType;
+        _layerAlpha = info.AlphaType;
+        _layerScale = scale;
+        _layerOffX = offset.X;
+        _layerOffY = offset.Y;
+        _layerDpi = DpiScale;
+        _layerTransparent = TransparentBackground;
+        _layerVersion = Scene.ContentVersion;
+        _layerBg = Scene.Background;
+        _layerBgColor = Scene.BackgroundColor;
+        _layerSceneW = Scene.Width;
+        _layerSceneH = Scene.Height;
+
+        var items = Scene.Items;
+        _layerOrder = items.ToArray();
+        _layerVis = new bool[items.Count];
+        _layerBlurBmp = new SKBitmap?[items.Count];
+        _layerBlurDirty = new bool[items.Count];
+        var filter = Scene.HitFilter;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            _layerVis[i] = filter == null || filter(item);
+            if (item is BlurItem blur)
+            {
+                _layerBlurBmp[i] = blur.BakedBitmap;
+                _layerBlurDirty[i] = blur.NeedsBake || blur.DragPreview;
+            }
+        }
+    }
+
+    private void RebuildLayer(SKImageInfo info, float scale, SKPoint offset, int split)
+    {
+        _layer?.Dispose();
+        _layer = null;
+        _layerSplit = int.MinValue;
+        if (info.Width <= 0 || info.Height <= 0)
+            return;
+
+        var color = info.ColorType == SKColorType.Unknown ? SKColorType.Bgra8888 : info.ColorType;
+        var alpha = info.AlphaType == SKAlphaType.Unknown ? SKAlphaType.Premul : info.AlphaType;
+        var layerInfo = new SKImageInfo(info.Width, info.Height, color, alpha);
+        try
+        {
+            using var surface = SKSurface.Create(layerInfo);
+            if (surface == null)
+                return;
+            var c = surface.Canvas;
+            c.Clear(EditorClearColor());
+            c.Save();
+            c.Translate(offset.X, offset.Y);
+            c.Scale(scale);
+            SceneRenderer.RenderBackdrop(c, Scene, highQuality: false);
+            int end = split < 0 ? Scene.Items.Count : split;
+            for (int i = 0; i < end; i++)
+                SceneRenderer.RenderItem(c, Scene, Scene.Items[i]);
+            c.Restore();
+            c.Flush();
+            var image = surface.Snapshot();
+            if (image == null)
+                return;
+            _layer = image;
+            RememberLayerKey(info, scale, offset, split);
+        }
+        catch
+        {
+            _layer?.Dispose();
+            _layer = null;
+            _layerSplit = int.MinValue;
+        }
+    }
 }

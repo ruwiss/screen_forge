@@ -250,6 +250,8 @@ public sealed class RecordingOverlayWindow
         }
 
         bool stopping = false;
+        // Video Stop bitene kadar kapanış iptal. Erken gizlenirse grace karesi yanlış yakalanır.
+        bool closeAllowed = false;
 
         void UpdateRecordingVisuals()
         {
@@ -274,16 +276,30 @@ public sealed class RecordingOverlayWindow
         {
             if (stopping) return;
             stopping = true;
+            _session.LimitReached -= OnLimitReached;
+
             if (_kind == RecordingKind.Video)
             {
+                // Grace 1 sn Stop'un içinde. Çerçeve Join/Finalize bitene kadar açık kalır.
                 stopBtn.Content = "Duruyor";
                 stopBtn.IsEnabled = false;
                 pauseBtn.IsEnabled = false;
                 restartBtn.IsEnabled = false;
+                stopBtn.Opacity = 0.45;
+                pauseBtn.Opacity = 0.45;
+                restartBtn.Opacity = 0.45;
                 barWin.UpdateLayout();
+                StopVideoOffUi(barWin.Dispatcher, () => _session.Stop(), FinishStopUi);
+                return;
             }
-            _session.LimitReached -= OnLimitReached;
+
             _session.Stop();
+            FinishStopUi();
+        }
+
+        void FinishStopUi()
+        {
+            closeAllowed = true;
             if (keyboardHook != IntPtr.Zero) { UnhookWindowsHookEx(keyboardHook); keyboardHook = IntPtr.Zero; }
             borderWin.Close();
             barWin.Close();
@@ -328,15 +344,17 @@ public sealed class RecordingOverlayWindow
         };
         barWin.Closing += (_, e) =>
         {
-            if (stopping) return;
+            if (closeAllowed) return;
             e.Cancel = true;
-            barWin.Dispatcher.BeginInvoke(DoStop);
+            if (!stopping)
+                barWin.Dispatcher.BeginInvoke(DoStop);
         };
         borderWin.Closing += (_, e) =>
         {
-            if (stopping) return;
+            if (closeAllowed) return;
             e.Cancel = true;
-            barWin.Dispatcher.BeginInvoke(DoStop);
+            if (!stopping)
+                barWin.Dispatcher.BeginInvoke(DoStop);
         };
 
         var uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(_kind == RecordingKind.Video ? 50 : 500) };
@@ -431,6 +449,37 @@ public sealed class RecordingOverlayWindow
 
         borderWin.Show();
         barWin.Show();
+    }
+
+    /// <summary>
+    /// VideoRecorder.Stop (grace 1 sn, Join en fazla ~6 sn, Finalize yakalama finally'sinde)
+    /// UI iş parçacığında çalışmaz. UI hemen döner; iş bitince <paramref name="completedOnUi"/>
+    /// aynı dispatcher'da pencereleri kapatır. PromptSave ancak bu dönüşten sonra çalışır.
+    /// </summary>
+    internal static void StopVideoOffUi(Dispatcher dispatcher, Action stopJoinFinalize, Action completedOnUi)
+    {
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                stopJoinFinalize();
+            }
+            catch
+            {
+                // Stop hatayı Failure'a yazar. UI yine de kapanmalı.
+            }
+
+            try
+            {
+                if (dispatcher.HasShutdownStarted)
+                    return;
+                dispatcher.BeginInvoke(() => completedOnUi());
+            }
+            catch
+            {
+                // Dispatcher kapanmışsa pencere de gidiyor.
+            }
+        });
     }
 
     private static bool IsDown(int virtualKey) => (GetAsyncKeyState(virtualKey) & 0x8000) != 0;

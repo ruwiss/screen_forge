@@ -59,7 +59,18 @@ internal sealed class GifFile : IDisposable
         if (!UseGlobalPalette || samples.Count == 0)
             return;
 
-        var merged = MergeSamples(samples);
+        BuildGlobalPalette(MergeSamples(samples));
+    }
+
+    /// <summary>
+    /// Önceden birleştirilmiş örnek tamponundan global paleti kurar.
+    /// Birleştirme <see cref="MergeSamples(int, Func{int, int}, Func{int, byte[]})"/> ile aynı kalır.
+    /// </summary>
+    public void BuildGlobalPalette(byte[] merged)
+    {
+        if (!UseGlobalPalette || merged.Length == 0)
+            return;
+
         // Global palette delta karelerde saydamlık gerektirir → bir slot ayır.
         int maxColors = Math.Clamp(MaximumNumberColor, 2, 256) - 1;
         _globalPalette = BuildPalette(merged, maxColors);
@@ -151,20 +162,31 @@ internal sealed class GifFile : IDisposable
 
     /// <summary>Global palet için kareleri seyreltip tek bir örnek tampona toplar.</summary>
     private static byte[] MergeSamples(IReadOnlyList<byte[]> samples)
+        => MergeSamples(samples.Count, i => samples[i].Length, i => samples[i]);
+
+    /// <summary>
+    /// Örnekleri teker teker alıp aynı birleştirmeyi yapar. Geri çağrı dönünce
+    /// o karenin tamponu tutulmaz.
+    /// </summary>
+    internal static byte[] MergeSamples(int count, Func<int, int> byteLength, Func<int, byte[]> pixels)
     {
         const int MaxSampleBytes = 8 * 1024 * 1024; // 2M piksel — palet için fazlasıyla yeterli
 
         long total = 0;
-        foreach (var s in samples) total += s.LongLength;
+        for (int i = 0; i < count; i++)
+            total += byteLength(i);
+
         if (total <= MaxSampleBytes)
         {
             var all = new byte[total];
             int offset = 0;
-            foreach (var s in samples)
+            for (int s = 0; s < count; s++)
             {
-                Buffer.BlockCopy(s, 0, all, offset, s.Length);
-                offset += s.Length;
+                var sample = pixels(s);
+                Buffer.BlockCopy(sample, 0, all, offset, sample.Length);
+                offset += sample.Length;
             }
+
             return all;
         }
 
@@ -173,14 +195,15 @@ internal sealed class GifFile : IDisposable
         var buffer = new byte[MaxSampleBytes];
         int written = 0;
 
-        foreach (var s in samples)
+        for (int s = 0; s < count; s++)
         {
-            for (int i = 0; i + 3 < s.Length && written + 3 < buffer.Length; i += 4 * stride)
+            var sample = pixels(s);
+            for (int i = 0; i + 3 < sample.Length && written + 3 < buffer.Length; i += 4 * stride)
             {
-                buffer[written++] = s[i];
-                buffer[written++] = s[i + 1];
-                buffer[written++] = s[i + 2];
-                buffer[written++] = s[i + 3];
+                buffer[written++] = sample[i];
+                buffer[written++] = sample[i + 1];
+                buffer[written++] = sample[i + 2];
+                buffer[written++] = sample[i + 3];
             }
         }
 

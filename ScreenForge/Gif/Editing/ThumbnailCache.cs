@@ -24,7 +24,12 @@ internal sealed class ThumbnailCache
     private int _width;
     private int _height;
 
+    private ImageSource? _placeholder;
+
     public ThumbnailCache(int targetWidth = 76) => _targetWidth = Math.Max(8, targetWidth);
+
+    /// <summary>Şerit dolmadan gösterilen ortak yer tutucu.</summary>
+    public ImageSource Placeholder => _placeholder ??= CreatePlaceholder();
 
     /// <summary>
     /// Kare boyutu değiştiğinde önbellek geçersizdir; eski küçük resimler
@@ -40,44 +45,67 @@ internal sealed class ThumbnailCache
         _cache.Clear();
     }
 
+    public bool TryGet(EditorFrame frame, out ImageSource? source)
+        => _cache.TryGetValue(frame, out source);
+
     /// <summary>Verilen karenin küçük resmini döndürür; yoksa üretir.</summary>
     public ImageSource Get(EditorFrame frame)
     {
         if (_cache.TryGetValue(frame, out var cached))
             return cached;
 
-        var thumbnail = Render(frame);
-        _cache.Add(frame, thumbnail);
-        return thumbnail;
+        if (!TryScale(frame, _width, _height, out var bgra, out int dstW, out int dstH))
+            return Placeholder;
+
+        return Store(frame, bgra, dstW, dstH);
     }
 
-    public void Clear() => _cache.Clear();
-
-    private ImageSource Render(EditorFrame frame)
+    /// <summary>
+    /// Küçük resmi UI dışında üretir. <see cref="EditorFrame.Pixels"/> önbelleğini doldurmaz.
+    /// </summary>
+    public bool TryScale(EditorFrame frame, int width, int height, out byte[] bgra, out int dstW, out int dstH)
     {
-        if (_width <= 0 || _height <= 0)
-            return CreatePlaceholder();
+        bgra = Array.Empty<byte>();
+        dstW = 0;
+        dstH = 0;
 
-        double scale = Math.Min(1.0, _targetWidth / (double)_width);
-        int dstW = Math.Max(1, (int)Math.Round(_width * scale));
-        int dstH = Math.Max(1, (int)Math.Round(_height * scale));
+        if (width <= 0 || height <= 0)
+            return false;
+
+        double scale = Math.Min(1.0, _targetWidth / (double)width);
+        dstW = Math.Max(1, (int)Math.Round(width * scale));
+        dstH = Math.Max(1, (int)Math.Round(height * scale));
 
         int raw = frame.RawLength;
         var rented = ArrayPool<byte>.Shared.Rent(raw);
         try
         {
             FrameStore.Decompress(frame.Packed, rented.AsSpan(0, raw));
-            var small = Downscale(rented, _width, _height, dstW, dstH);
-            var source = BitmapSource.Create(dstW, dstH, 96, 96,
-                PixelFormats.Bgra32, null, small, dstW * 4);
-            source.Freeze();
-            return source;
+            bgra = Downscale(rented, width, height, dstW, dstH);
+            return true;
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(rented);
         }
     }
+
+    /// <summary>Ölçeklenmiş BGRA'yı dondurulmuş kaynağa çevirip önbelleğe alır.</summary>
+    public ImageSource Store(EditorFrame frame, byte[] bgra, int dstW, int dstH)
+    {
+        if (_cache.TryGetValue(frame, out var cached))
+            return cached;
+
+        var source = BitmapSource.Create(dstW, dstH, 96, 96, PixelFormats.Bgra32, null, bgra, dstW * 4);
+        source.Freeze();
+
+        if (!_cache.TryAdd(frame, source) && _cache.TryGetValue(frame, out var existing))
+            return existing;
+
+        return source;
+    }
+
+    public void Clear() => _cache.Clear();
 
     private static byte[] Downscale(byte[] src, int srcW, int srcH, int dstW, int dstH)
     {

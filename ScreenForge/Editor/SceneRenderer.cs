@@ -59,28 +59,35 @@ public static class SceneRenderer
         HighQualityPass = highQuality;
         try
         {
-            if (scene.BackgroundColor.Alpha > 0)
-                canvas.Clear(scene.BackgroundColor);
-
-            var bg = scene.Background;
-            var bgImg = scene.GetBackgroundImage();
-            if (bgImg != null && bg != null)
-            {
-                var sampling = highQuality ? QualitySampling : FastSampling;
-                canvas.DrawImage(bgImg, new SKRect(0, 0, bg.Width, bg.Height), sampling);
-            }
-
+            RenderBackdrop(canvas, scene, highQuality);
             foreach (var item in scene.Items)
-            {
-                if (scene.HitFilter != null && !scene.HitFilter(item))
-                    continue;
-                item.Render(canvas);
-            }
+                RenderItem(canvas, scene, item);
         }
         finally
         {
             HighQualityPass = prevHq;
         }
+    }
+
+    internal static void RenderBackdrop(SKCanvas canvas, Scene scene, bool highQuality)
+    {
+        if (scene.BackgroundColor.Alpha > 0)
+            canvas.Clear(scene.BackgroundColor);
+
+        var bg = scene.Background;
+        var bgImg = scene.GetBackgroundImage();
+        if (bgImg != null && bg != null)
+        {
+            var sampling = highQuality ? QualitySampling : FastSampling;
+            canvas.DrawImage(bgImg, new SKRect(0, 0, bg.Width, bg.Height), sampling);
+        }
+    }
+
+    internal static void RenderItem(SKCanvas canvas, Scene scene, SceneItem item)
+    {
+        if (scene.HitFilter != null && !scene.HitFilter(item))
+            return;
+        item.Render(canvas);
     }
 
     /// <summary>

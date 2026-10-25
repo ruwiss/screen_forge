@@ -329,6 +329,84 @@ public sealed class PresenterMathTests
         Assert.True(renderer.Undo());
         Assert.False(renderer.HasInk);
     }
+
+    [Fact]
+    public void PresenterRenderer_Tick_IdlePenIsNotDirty()
+    {
+        var renderer = new PresenterRenderer { Tool = PresenterTool.Pen, Cursor = new SKPoint(3, 4) };
+        var settings = new PresenterSettings();
+        renderer.Begin(new SKPoint(0, 0), settings);
+        renderer.Move(new SKPoint(80, 12), settings);
+        renderer.End();
+
+        Assert.True(renderer.HasInk);
+        Assert.False(renderer.Tick(settings));
+        renderer.Cursor = new SKPoint(400, 220);
+        Assert.False(renderer.Tick(settings));
+    }
+
+    [Fact]
+    public void PresenterRenderer_Tick_LaserFadeDirtyUntilExpired()
+    {
+        var renderer = new PresenterRenderer { Tool = PresenterTool.Laser };
+        var settings = new PresenterSettings { LaserFadeMs = 700 };
+        renderer.Begin(new SKPoint(0, 0), settings);
+        renderer.Move(new SKPoint(40, 0), settings);
+        renderer.End();
+
+        long now = Environment.TickCount64;
+        Assert.True(renderer.HasLaser);
+        Assert.True(renderer.TickAt(settings, now));
+        Assert.True(renderer.HasLaser);
+
+        Assert.True(renderer.TickAt(settings, now + settings.LaserFadeMs + 5000));
+        Assert.False(renderer.HasLaser);
+        Assert.False(renderer.TickAt(settings, now + settings.LaserFadeMs + 6000));
+    }
+
+    [Fact]
+    public void PresenterRenderer_Tick_SpotlightDirtyWhileAnimating_IdleWhenSettled()
+    {
+        var renderer = new PresenterRenderer { Spotlight = true, SpotlightAmount = 0f, Cursor = new SKPoint(10, 10) };
+        var settings = new PresenterSettings();
+
+        Assert.True(renderer.Tick(settings));
+        for (int i = 0; i < 30 && renderer.SpotlightAmount < 1f; i++)
+            Assert.True(renderer.Tick(settings));
+
+        Assert.Equal(1f, renderer.SpotlightAmount);
+        Assert.False(renderer.Tick(settings));
+
+        renderer.Cursor = new SKPoint(80, 40);
+        Assert.True(renderer.Tick(settings));
+        Assert.False(renderer.Tick(settings));
+
+        renderer.Spotlight = false;
+        Assert.True(renderer.Tick(settings));
+        for (int i = 0; i < 30 && renderer.SpotlightAmount > 0f; i++)
+            Assert.True(renderer.Tick(settings));
+
+        Assert.Equal(0f, renderer.SpotlightAmount);
+        Assert.False(renderer.Tick(settings));
+    }
+
+    [Fact]
+    public void StepSpotlight_ReachesTargetThenStops()
+    {
+        float amount = 0f;
+        bool moved = false;
+        for (int i = 0; i < 30 && amount != 1f; i++)
+        {
+            float next = PresenterRenderer.StepSpotlight(amount, on: true);
+            Assert.NotEqual(amount, next);
+            amount = next;
+            moved = true;
+        }
+
+        Assert.True(moved);
+        Assert.Equal(1f, amount);
+        Assert.Equal(1f, PresenterRenderer.StepSpotlight(amount, on: true));
+    }
 }
 
 public sealed class PresenterSettingsTests

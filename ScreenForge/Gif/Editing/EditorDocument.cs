@@ -11,28 +11,50 @@ public sealed class EditorFrame
 {
     private readonly byte[] _packed;
     private readonly int _rawLength;
+    private readonly object _decodeGate = new();
     private byte[]? _decoded;
 
     public EditorFrame(byte[] pixels, int delay, FrameInput? input = null)
-        : this(FrameStore.Compress(pixels), pixels.Length, delay, input ?? new FrameInput(), pixels)
+        : this(FrameStore.Compress(pixels), pixels.Length, delay, input ?? new FrameInput(), pixels, identity: 0)
     {
     }
 
-    private EditorFrame(byte[] packed, int rawLength, int delay, FrameInput input, byte[]? decoded)
+    private EditorFrame(byte[] packed, int rawLength, int delay, FrameInput input, byte[]? decoded, long identity)
     {
         _packed = packed;
         _rawLength = rawLength;
         Delay = delay;
         Input = input;
         _decoded = decoded;
+        Identity = identity > 0 ? identity : Interlocked.Increment(ref _nextIdentity);
     }
+
+    private static long _nextIdentity;
+
+    /// <summary>
+    /// Gecikme veya piksel kopyasında korunan kimlik.
+    /// Aynı nesne iki kez çoğaltılırsa kimlik de paylaşılır.
+    /// </summary>
+    internal long Identity { get; }
 
     /// <summary>Sıkıştırılmış kareden üretir; ham pikseller açılmaz.</summary>
     public static EditorFrame FromPacked(byte[] packed, int rawLength, int delay, FrameInput input)
-        => new(packed, rawLength, delay, input, decoded: null);
+        => new(packed, rawLength, delay, input, decoded: null, identity: 0);
 
     /// <summary>BGRA piksel verisi. İlk erişiste açılır ve önbelleğe alınır.</summary>
-    public byte[] Pixels => _decoded ??= FrameStore.Decompress(_packed, _rawLength);
+    public byte[] Pixels
+    {
+        get
+        {
+            var ready = Volatile.Read(ref _decoded);
+            if (ready != null)
+                return ready;
+
+            // Dışa aktarma arka planda açar; zaman çizelgesi aynı anda okuyabilir.
+            lock (_decodeGate)
+                return _decoded ??= FrameStore.Decompress(_packed, _rawLength);
+        }
+    }
 
     /// <summary>Karenin ekranda kalma süresi (ms).</summary>
     public int Delay { get; }
@@ -45,12 +67,16 @@ public sealed class EditorFrame
     internal bool IsDecoded => _decoded != null;
 
     public EditorFrame WithDelay(int delay)
-        => delay == Delay ? this : new EditorFrame(_packed, _rawLength, delay, Input, _decoded);
+        => delay == Delay ? this : new EditorFrame(_packed, _rawLength, delay, Input, _decoded, Identity);
 
     public EditorFrame WithPixels(byte[] pixels)
-        => new(FrameStore.Compress(pixels), pixels.Length, Delay, Input, decoded: null);
+        => new(FrameStore.Compress(pixels), pixels.Length, Delay, Input, decoded: null, Identity);
 
-    public void ReleaseDecoded() => _decoded = null;
+    public void ReleaseDecoded()
+    {
+        lock (_decodeGate)
+            _decoded = null;
+    }
 }
 
 /// <summary>Düzenlenebilir kare dizisinin değişmez anlık görüntüsü.</summary>
@@ -94,7 +120,9 @@ public sealed class EditorDocument
     /// <summary>Belge değiştiğinde tetiklenir (düzenleme, geri alma veya yineleme).</summary>
     public event Action? Changed;
 
-    public EditorDocument(IReadOnlyList<EditorFrame> frames, int width, int height, int historyLimit = 50)
+    public const int UndoLimit = 100;
+
+    public EditorDocument(IReadOnlyList<EditorFrame> frames, int width, int height, int historyLimit = UndoLimit)
     {
         _historyLimit = Math.Max(1, historyLimit);
         _current = new EditorSnapshot { Frames = frames, Width = width, Height = height };
@@ -108,6 +136,18 @@ public sealed class EditorDocument
 
     public bool CanUndo => _undo.Count > 0;
     public bool CanRedo => _redo.Count > 0;
+    public int UndoCount => _undo.Count;
+
+    /// <summary>Tavan aşılınca en eski kare anlığını düşürür. Olay üretmez.</summary>
+    public bool DropOldestUndo()
+    {
+        if (_undo.Count == 0)
+            return false;
+
+        _undo.RemoveAt(0);
+        _undoLabels.RemoveAt(0);
+        return true;
+    }
 
     /// <summary>Geri alınacak işlemin adı; yoksa <see langword="null"/>.</summary>
     public string? UndoLabel => _undoLabels.Count > 0 ? _undoLabels[^1] : null;

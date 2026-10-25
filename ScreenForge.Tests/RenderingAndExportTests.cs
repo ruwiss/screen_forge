@@ -124,4 +124,53 @@ public sealed class RenderingAndExportTests
         Assert.Equal(255, dest[8 + 1]); // G
         Assert.Equal(255, dest[8 + 3]); // A
     }
+
+    [Fact]
+    public void EncodeAndDib_RunOffCallerThread_PreservesAlphaAndJpegWhite()
+    {
+        using var bmp = new SKBitmap(32, 32, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using (var canvas = new SKCanvas(bmp))
+        using (var paint = new SKPaint { Color = new SKColor(255, 0, 0, 128), Style = SKPaintStyle.Fill, IsAntialias = false })
+        {
+            canvas.Clear(SKColors.Transparent);
+            canvas.DrawRect(new SKRect(0, 0, 16, 16), paint);
+        }
+
+        int caller = Environment.CurrentManagedThreadId;
+        byte[] png = null!, dib = null!, jpeg = null!;
+        int worker = caller;
+        var thread = new Thread(() =>
+        {
+            worker = Environment.CurrentManagedThreadId;
+            png = ImageExporter.EncodeToBytes(bmp, ImageFormat.Png, 100);
+            dib = new byte[ImageExporter.DibV5ByteCount(bmp.Width, bmp.Height)];
+            ImageExporter.WriteDibV5(bmp, dib);
+            jpeg = ImageExporter.EncodeToBytes(bmp, ImageFormat.Jpeg, 95);
+        });
+        thread.Start();
+        thread.Join();
+
+        Assert.NotEqual(caller, worker);
+
+        using var decoded = SKBitmap.Decode(png);
+        Assert.NotNull(decoded);
+        Assert.Equal(0, decoded!.GetPixel(24, 24).Alpha);
+        Assert.InRange(decoded.GetPixel(4, 4).Alpha, 100, 160);
+        Assert.InRange(decoded.GetPixel(4, 4).Red, 200, 255);
+
+        // CF_DIBV5 pikselleri 124. bayttan, alttan üste, düz alfa.
+        int stride = bmp.Width * 4;
+        int red = 124 + (bmp.Height - 1 - 4) * stride + 4 * 4;
+        int clear = 124 + (bmp.Height - 1 - 24) * stride + 24 * 4;
+        Assert.InRange(dib[red + 2], 250, 255);
+        Assert.InRange(dib[red + 3], 100, 160);
+        Assert.Equal(0, dib[clear + 3]);
+
+        using var jpegBmp = SKBitmap.Decode(jpeg);
+        Assert.NotNull(jpegBmp);
+        Assert.InRange(jpegBmp!.GetPixel(24, 24).Red, 240, 255);
+        Assert.InRange(jpegBmp.GetPixel(24, 24).Green, 240, 255);
+        Assert.InRange(jpegBmp.GetPixel(24, 24).Blue, 240, 255);
+        Assert.True(jpegBmp.GetPixel(4, 4).Red > jpegBmp.GetPixel(4, 4).Blue + 40);
+    }
 }

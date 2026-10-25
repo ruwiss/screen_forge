@@ -22,6 +22,9 @@ internal sealed class DxgiFrameSource : IFrameSource
     /// <summary>Yeni masaüstü görüntüsü için beklenecek süre. Kayıt döngüsü 1 ms kullanır; uzun bekleme kare aralığını kaçırır.</summary>
     public int AcquireTimeoutMs { get; set; } = 40;
 
+    /// <summary>Son AcquireNextFrame yeni kare olmadan döndü. Aygıt koptu veya erişim kaybı değildir.</summary>
+    public bool LastAcquireTimedOut { get; private set; }
+
     private DxgiFrameSource(
         ID3D11Device device,
         ID3D11DeviceContext context,
@@ -112,11 +115,17 @@ internal sealed class DxgiFrameSource : IFrameSource
         return null;
     }
 
+    /// <summary>LastPresentTime 0 ise masaüstü pikseli değişmedi; GPU readback yapılmaz.</summary>
+    internal static bool IsPointerOnlyFrame(long lastPresentTime) => lastPresentTime == 0;
+
     public bool TryCopyBgra(Span<byte> dest, out long qpcHundredNanos)
     {
         qpcHundredNanos = 0;
         if (_disposed || dest.Length < _width * _height * 4)
+        {
+            LastAcquireTimedOut = false;
             return false;
+        }
 
         if (!_released)
         {
@@ -127,11 +136,25 @@ internal sealed class DxgiFrameSource : IFrameSource
         uint timeout = (uint)Math.Clamp(AcquireTimeoutMs, 0, 1000);
         Result hr = _duplication.AcquireNextFrame(timeout, out OutduplFrameInfo info, out IDXGIResource? resource);
         if (hr.Failure || resource is null)
+        {
+            LastAcquireTimedOut = hr == Vortice.DXGI.ResultCode.WaitTimeout;
             return false;
+        }
 
+        LastAcquireTimedOut = false;
         _released = false;
         try
         {
+            if (IsPointerOnlyFrame(info.LastPresentTime))
+            {
+                // Bazı sürücüler 0 raporlayıp pikseli değiştirmiş olabilir; bir sonraki gerçek present'e kadar last kalır.
+                try { _duplication.ReleaseFrame(); } catch { /* already released */ }
+                _released = true;
+                resource.Dispose();
+                resource = null;
+                return false;
+            }
+
             using var texture = resource.QueryInterface<ID3D11Texture2D>();
             var box = new Box(
                 _crop.X,
@@ -167,7 +190,7 @@ internal sealed class DxgiFrameSource : IFrameSource
         }
         finally
         {
-            resource.Dispose();
+            resource?.Dispose();
         }
     }
 

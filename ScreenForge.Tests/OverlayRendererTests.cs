@@ -1,6 +1,8 @@
 using System.Drawing;
 using System.Drawing.Imaging;
+using ScreenForge.Gif;
 using ScreenForge.Gif.Editing;
+using ScreenForge.Gif.Input;
 
 namespace ScreenForge.Tests;
 
@@ -248,6 +250,100 @@ public sealed class OverlayRendererTests
         Apply(pixels, 64, 64, set, 0, 1);
 
         Assert.Equal(original, pixels);
+    }
+
+    [Fact]
+    public void SemiTransparentRed_OnFlatBackground_DoesNotCollapseToBlack()
+    {
+        // (255,0,0,128) düz renk. Bayt karışımı siyahta 128'e çöker; sRGB/WPF ≈ 188.
+        // Beyaz zeminde kırmızı kanal 255 kalır, pembe açılır (≈188, koyu 127 değil).
+        byte onBlack = StraightOverlay.Mix(255, 0, 128);
+        byte onWhite = StraightOverlay.Mix(0, 255, 128);
+        Assert.InRange((int)onBlack, 175, 205);
+        Assert.Equal(255, StraightOverlay.Mix(255, 255, 128));
+        Assert.InRange((int)onWhite, 175, 205);
+
+        var black = MakePixels(8, 8, 0);
+        var flat = StraightOverlay.Draw(black, 8, 8, graphics =>
+        {
+            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+            using var brush = new SolidBrush(Color.FromArgb(128, 255, 0, 0));
+            graphics.FillRectangle(brush, 0, 0, 8, 8);
+        });
+
+        Assert.Equal(onBlack, flat[2]);
+        Assert.Equal(0, flat[1]);
+        Assert.Equal(0, flat[0]);
+        Assert.Equal(255, flat[3]);
+
+        var white = MakePixels(8, 8, 255);
+        var pink = StraightOverlay.Draw(white, 8, 8, graphics =>
+        {
+            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+            using var brush = new SolidBrush(Color.FromArgb(128, 255, 0, 0));
+            graphics.FillRectangle(brush, 0, 0, 8, 8);
+        });
+
+        Assert.Equal(255, pink[2]);
+        Assert.Equal(onWhite, pink[1]);
+        Assert.Equal(onWhite, pink[0]);
+        Assert.Equal(255, pink[3]);
+
+        // Alfa 0 = GIF'te değişmedi. Kaplama değmemiş piksel saydam kalır.
+        var clear = new byte[8 * 8 * 4];
+        var masked = StraightOverlay.Draw(clear, 8, 8, graphics =>
+        {
+            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+            using var brush = new SolidBrush(Color.FromArgb(128, 255, 0, 0));
+            graphics.FillRectangle(brush, 4, 0, 4, 8);
+        });
+
+        Assert.Equal(0, masked[3]);
+        int covered = 4 * 4;
+        Assert.Equal(onBlack, masked[covered + 2]);
+        Assert.Equal(0, masked[covered + 1]);
+        Assert.Equal(0, masked[covered]);
+        Assert.Equal(255, masked[covered + 3]);
+
+        // Her iki çizici de aynı birleşimi kullanır; halka siyaha çökmez.
+        var frame = MakePixels(32, 32, 0);
+        var input = new FrameInput
+        {
+            CursorX = 16,
+            CursorY = 16,
+            CursorVisible = true,
+            ClickStarted = true,
+            Buttons = MouseButtons.Right,
+        };
+        var ring = InputOverlayRenderer.Apply(frame, 32, 32, input, new InputOverlayOptions
+        {
+            HighlightClicks = true,
+            ShowKeys = false,
+            Radius = 14,
+            RightClickColor = Color.FromArgb(128, 255, 0, 0),
+        });
+
+        int center = (16 * 32 + 16) * 4;
+        Assert.InRange((int)ring[center + 2], 175, 205);
+        Assert.InRange((int)ring[center + 1], 0, 12);
+        Assert.InRange((int)ring[center], 0, 12);
+        Assert.Equal(255, ring[center + 3]);
+
+        var bar = Apply(frame, 32, 32, new OverlaySet
+        {
+            Progress = new ProgressOptions
+            {
+                Enabled = true,
+                Style = ProgressStyle.Bar,
+                Color = Color.FromArgb(128, 255, 0, 0),
+                TrackColor = Color.FromArgb(0, 0, 0, 0),
+                Thickness = 32,
+                Placement = OverlayPlacement.TopLeft,
+            },
+        }, 0, 1);
+
+        Assert.InRange((int)bar[center + 2], 175, 205);
+        Assert.Equal(255, bar[center + 3]);
     }
 
     // ─── Yardımcılar ──────────────────────────────────────────────────────────

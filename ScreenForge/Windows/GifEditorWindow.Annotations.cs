@@ -6,6 +6,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
 using System.Windows.Media.Effects;
 using System.Windows.Threading;
 using ScreenForge.Editor;
@@ -88,6 +89,8 @@ public sealed partial class GifEditorWindow
         (ToolRect, EditorTool.Rectangle),
         (ToolEllipse, EditorTool.Ellipse),
         (ToolArrow, EditorTool.Arrow),
+        (ToolLine, EditorTool.Line),
+        (ToolHighlight, EditorTool.Highlight),
         (ToolPen, EditorTool.Pen),
         (ToolText, EditorTool.Text),
         (ToolStep, EditorTool.Step),
@@ -151,6 +154,8 @@ public sealed partial class GifEditorWindow
         EditorTool.Rectangle => "Dikdörtgen",
         EditorTool.Ellipse => "Elips",
         EditorTool.Arrow => "Ok",
+        EditorTool.Line => "Çizgi",
+        EditorTool.Highlight => "Fosfor",
         EditorTool.Pen => "Kalem",
         EditorTool.Text => "Metin",
         EditorTool.Step => "Adım",
@@ -195,6 +200,14 @@ public sealed partial class GifEditorWindow
         _annotationCanvas.SelectionChanged += OnAnnotationSelectionChanged;
         _annotationCanvas.ItemMoved += OnAnnotationItemMoved;
         _annotationCanvas.TextEditRequested += BeginTextEdit;
+        _annotationCanvas.ItemOffset = item =>
+        {
+            var clip = _track.ClipOf(item);
+            return clip.Length > 1 ? clip.OffsetAt(CurrentFrame) : SKPoint.Empty;
+        };
+        _annotationCanvas.MoveUsesOffset = item => _track.ClipOf(item).Length > 1;
+        _annotationCanvas.OffsetMoveCommitted += OnOffsetMoveCommitted;
+        _annotationCanvas.OffsetMovesCompleted += CommitOffsetBatch;
         _track.Scene.Changed += OnAnnotationSceneChanged;
 
         // Yalnızca geçerli karede duran nesneler seçilebilir olmalı; aksi hâlde
@@ -359,16 +372,16 @@ public sealed partial class GifEditorWindow
     {
         int depth = _track.Scene.UndoDepth;
 
-        while (_annotationDepth < depth)
+        while (_history.CountOf(EditScope.Annotation) < depth)
         {
-            _history.Record(EditScope.Annotation);
-            _annotationDepth++;
+            var dropped = _history.Record(EditScope.Annotation);
+            BalanceHistory(dropped);
         }
 
-        // Geri alma sahne tarafında gerçekleştiyse sayaç da gerilemeli.
-        if (_annotationDepth > depth)
-            _annotationDepth = depth;
+        while (_history.CountOf(EditScope.Annotation) > depth)
+            _history.RemoveOldest(EditScope.Annotation);
 
+        _annotationDepth = depth;
         UpdateChrome();
     }
 
@@ -422,7 +435,10 @@ public sealed partial class GifEditorWindow
             if (_track.IsRegistered(item))
                 continue;
 
-            _track.Register(item, CurrentFrame, CurrentFrame, ItemLabel(item));
+            int end = SpreadNewDrawingsToEnd
+                ? Math.Max(CurrentFrame, _document.FrameCount - 1)
+                : CurrentFrame;
+            _track.Register(item, CurrentFrame, end, ItemLabel(item));
         }
     }
 
@@ -444,21 +460,39 @@ public sealed partial class GifEditorWindow
     /// </remarks>
     private void OnAnnotationItemMoved()
     {
+        // Sürüklerken tam kare ve şerit yenilenmez. Bırakınca bir kez güncellenir.
+    }
+
+    /// <summary>Yeni çizim bu kareden sona yayılsın. Varsayılan kapalı: yalnız bu kare.</summary>
+    internal bool SpreadNewDrawingsToEnd
+    {
+        get => _spreadNewDrawingsToEnd;
+        set => _spreadNewDrawingsToEnd = value;
+    }
+
+    private bool _spreadNewDrawingsToEnd;
+
+    /// <summary>Seçili nesneleri geçerli kareden son kareye uzatır.</summary>
+    internal void SpreadSelectionFromHereToEnd()
+    {
         var canvas = _annotationCanvas;
-        if (canvas == null)
+        if (canvas == null || canvas.Selection.Count == 0 || _document.FrameCount == 0)
             return;
 
+        int frame = CurrentFrame;
+        int last = _document.FrameCount - 1;
         foreach (var item in canvas.Selection)
         {
             var clip = _track.ClipOf(item);
-
-            if (clip.Length > 1)
-                clip.SetOffsetAt(CurrentFrame, clip.OffsetAt(CurrentFrame));
+            if (frame < clip.StartFrame)
+                clip.StartFrame = frame;
+            clip.EndFrame = Math.Max(clip.EndFrame, last);
         }
 
         RefreshClips();
         UpdateClipToolbar();
         UpdatePreview();
+        ShowToast("Buradan sona yayıldı");
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -737,6 +771,9 @@ public sealed partial class GifEditorWindow
                 ClipScroll.ScrollToHorizontalOffset(e.HorizontalOffset);
                 _clipScrollSyncing = false;
             }
+
+            if (Math.Abs(e.HorizontalChange) > 0.01)
+                PaintTimelineRange();
         };
 
         ClipScroll.ScrollChanged += (_, e) =>
@@ -792,8 +829,17 @@ public sealed partial class GifEditorWindow
 
     private void RefreshPlayheadMarks()
     {
-        for (int i = 0; i < _timelineItems.Count; i++)
-            _timelineItems[i].IsPlayhead = i == CurrentFrame;
+        int next = _document.FrameCount == 0 ? -1 : CurrentFrame;
+        if (next == _playheadMark)
+            return;
+
+        if (_playheadMark >= 0 && _playheadMark < _timelineItems.Count)
+            _timelineItems[_playheadMark].IsPlayhead = false;
+
+        _playheadMark = next;
+
+        if (next >= 0 && next < _timelineItems.Count)
+            _timelineItems[next].IsPlayhead = true;
     }
 
     /// <summary>Oynatma kaydırmasını durdurur; mevcut konumda bırakır.</summary>
@@ -1149,14 +1195,27 @@ public sealed partial class GifEditorWindow
             return;
         }
 
-        int changed = _track.ClearFrame(SelectedIndex);
+        int frame = CurrentFrame;
+        if (_playing)
+        {
+            StopPlayback();
+            SelectFrame(frame);
+        }
+        else
+        {
+            frame = SelectedIndex;
+        }
 
-        RebuildClipRows();
-        UpdatePreview();
+        var before = CaptureClipMemento();
+        int changed = _track.ClearFrame(frame);
+        if (changed == 0)
+        {
+            ShowToast("Bu karede nesne yok");
+            return;
+        }
 
-        ShowToast(changed == 0
-            ? "Bu karede nesne yok"
-            : $"Kare {SelectedIndex + 1}: {changed} nesne temizlendi");
+        CommitClipOnlyEdit("Bu kareden kaldır", before, toast: false);
+        ShowToast($"Kare {frame + 1}: {changed} nesne bu kareden kaldırıldı");
     }
 
     /// <summary>Seçili çubukları GIF'in başından sonuna kadar uzatır.</summary>
@@ -1209,6 +1268,14 @@ public sealed partial class GifEditorWindow
     /// </remarks>
     private bool TryPasteAnnotation()
     {
+        if (_clipboard.Count > 0)
+            return PasteAnnotationClipboard();
+
+        return TryPasteClipboardImage();
+    }
+
+    private bool PasteAnnotationClipboard()
+    {
         if (_clipboard.Count == 0 || _annotationCanvas is not { } canvas)
             return false;
 
@@ -1235,6 +1302,69 @@ public sealed partial class GifEditorWindow
         UpdatePreview();
         ShowToast(pasted.Count == 1 ? "Nesne yapıştırıldı" : $"{pasted.Count} nesne yapıştırıldı");
         return true;
+    }
+
+    /// <summary>Sistem panosundaki görüntüyü geçerli kareye sığdırır. Belge boyutu değişmez.</summary>
+    private bool TryPasteClipboardImage()
+    {
+        SKBitmap? bitmap = null;
+        try
+        {
+            bitmap = ImageExporter.TryGetClipboardBitmap();
+            if (bitmap == null && Clipboard.ContainsImage())
+            {
+                var source = Clipboard.GetImage();
+                if (source != null)
+                    bitmap = BitmapSourceToSk(source);
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (bitmap == null)
+            return false;
+
+        EnsureAnnotationCanvas();
+        float sceneW = Math.Max(1, _track.Scene.Width);
+        float sceneH = Math.Max(1, _track.Scene.Height);
+        float maxW = sceneW * 0.6f;
+        float maxH = sceneH * 0.6f;
+        float scale = Math.Min(1f, Math.Min(maxW / Math.Max(1, bitmap.Width), maxH / Math.Max(1, bitmap.Height)));
+        float width = bitmap.Width * scale;
+        float height = bitmap.Height * scale;
+        var topLeft = SceneClipboard.ClampTopLeft(
+            (sceneW - width) / 2f, (sceneH - height) / 2f, width, height, sceneW, sceneH);
+        var item = new ImageItem
+        {
+            Bitmap = bitmap,
+            Bounds = new SKRect(topLeft.X, topLeft.Y, topLeft.X + width, topLeft.Y + height),
+        };
+        _track.Scene.Apply(new AddItemAction(item));
+        _annotationCanvas?.SetSelection(item);
+        ShowToast("Görsel yapıştırıldı");
+        return true;
+    }
+
+    private static SKBitmap? BitmapSourceToSk(BitmapSource source)
+    {
+        try
+        {
+            var converted = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+            int width = converted.PixelWidth;
+            int height = converted.PixelHeight;
+            int stride = width * 4;
+            var buffer = new byte[stride * height];
+            converted.CopyPixels(buffer, stride, 0);
+            var bitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+            System.Runtime.InteropServices.Marshal.Copy(buffer, 0, bitmap.GetPixels(), buffer.Length);
+            return bitmap;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -1282,15 +1412,15 @@ public sealed partial class GifEditorWindow
     /// <summary>Çizim nesnesi seçiliyken ilgili tuşları nesneye yönlendirir.</summary>
     private bool HandleAnnotationKey(Key key, bool ctrl, bool shift)
     {
+        if (key == Key.V && ctrl)
+        {
+            EnsureAnnotationCanvas();
+            TryPasteAnnotation();
+            return true;
+        }
+
         var canvas = _annotationCanvas;
-        if (canvas == null)
-            return false;
-
-        // Yapıştırma seçim gerektirmez.
-        if (key == Key.V && ctrl && _clipboard.Count > 0)
-            return TryPasteAnnotation();
-
-        if (canvas.Selection.Count == 0)
+        if (canvas == null || canvas.Selection.Count == 0)
             return false;
 
         switch (key)
@@ -1325,8 +1455,10 @@ public sealed partial class GifEditorWindow
                 float dx = key == Key.Left ? -step : key == Key.Right ? step : 0;
                 float dy = key == Key.Up ? -step : key == Key.Down ? step : 0;
 
+                if (TryNudgeAsOffset(dx, dy))
+                    return true;
+
                 canvas.NudgeSelection(dx, dy);
-                OnAnnotationItemMoved();
                 return true;
             }
         }
@@ -1443,23 +1575,123 @@ public sealed partial class GifEditorWindow
         _annotationCanvas?.InvalidateVisual();
     }
 
-    /// <summary>Dışa aktarım için tüm görünür nesneleri karelere işler.</summary>
-    private List<byte[]> ComposeForExport(List<byte[]> frames, int rangeStart,
-        int outputWidth, int outputHeight, CancellationToken token)
+    private readonly List<ClipMemento> _clipUndo = new();
+    private readonly List<ClipMemento> _clipRedo = new();
+    private ClipMemento? _offsetBatch;
+
+    private void OnOffsetMoveCommitted(SceneItem item, SKPoint delta)
     {
-        if (!AnnotationCompositor.HasWork(_track))
-            return frames;
+        _offsetBatch ??= CaptureClipMemento();
+        var clip = _track.ClipOf(item);
+        var current = clip.OffsetAt(CurrentFrame);
+        clip.SetOffsetAt(CurrentFrame, new SKPoint(current.X + delta.X, current.Y + delta.Y));
+    }
 
-        var result = new List<byte[]>(frames.Count);
+    private void CommitOffsetBatch()
+    {
+        if (_offsetBatch == null)
+            return;
 
-        for (int i = 0; i < frames.Count; i++)
+        var before = _offsetBatch;
+        _offsetBatch = null;
+        CommitClipOnlyEdit("Konum", before, toast: false);
+    }
+
+    private bool TryNudgeAsOffset(float dx, float dy)
+    {
+        var canvas = _annotationCanvas;
+        if (canvas == null || canvas.Selection.Count == 0)
+            return false;
+
+        if (canvas.Selection.Any(item => _track.ClipOf(item).Length <= 1))
+            return false;
+
+        var before = CaptureClipMemento();
+        foreach (var item in canvas.Selection)
         {
-            token.ThrowIfCancellationRequested();
-
-            result.Add(AnnotationCompositor.Apply(frames[i], outputWidth, outputHeight,
-                _track, rangeStart + i, _document.Width, _document.Height));
+            var clip = _track.ClipOf(item);
+            var current = clip.OffsetAt(CurrentFrame);
+            clip.SetOffsetAt(CurrentFrame, new SKPoint(current.X + dx, current.Y + dy));
         }
 
-        return result;
+        CommitClipOnlyEdit("Konum", before, toast: false);
+        _annotationCanvas?.InvalidateVisual();
+        return true;
     }
+
+    private sealed class ClipMemento
+    {
+        public required List<ClipEntry> Entries { get; init; }
+
+        public bool Contains(SceneItem item)
+            => Entries.Exists(entry => ReferenceEquals(entry.Item, item));
+    }
+
+    private sealed class ClipEntry
+    {
+        public required SceneItem Item { get; init; }
+        public required ObjectClip Clip { get; init; }
+        public required SceneItem Geometry { get; init; }
+    }
+
+    private ClipMemento CaptureClipMemento()
+    {
+        var entries = new List<ClipEntry>(_track.Scene.Items.Count);
+        foreach (var item in _track.Scene.Items)
+        {
+            entries.Add(new ClipEntry
+            {
+                Item = item,
+                Clip = _track.ClipOf(item).Clone(),
+                Geometry = item.Clone(),
+            });
+        }
+
+        return new ClipMemento { Entries = entries };
+    }
+
+    private void RestoreClipMemento(ClipMemento memento)
+    {
+        _suppressHistorySync = true;
+        try
+        {
+            var scene = _track.Scene;
+            scene.Items.Clear();
+            foreach (var entry in memento.Entries)
+            {
+                entry.Item.RestoreFrom(entry.Geometry);
+                scene.Items.Add(entry.Item);
+                _track.SetClip(entry.Item, entry.Clip.Clone());
+            }
+
+            scene.CanvasSize = new SKSize(_document.Width, _document.Height);
+            scene.RaiseChanged();
+        }
+        finally
+        {
+            _suppressHistorySync = false;
+        }
+
+        RebuildClipRows();
+    }
+
+    private void RemapClips(IReadOnlyList<EditorFrame> before, IReadOnlyList<EditorFrame> after)
+    {
+        if (!_track.TryRemapByIdentity(before, after))
+            return;
+
+        _track.Scene.CanvasSize = new SKSize(_document.Width, _document.Height);
+        _suppressHistorySync = true;
+        try
+        {
+            _track.Scene.RaiseChanged();
+        }
+        finally
+        {
+            _suppressHistorySync = false;
+        }
+
+        RefreshClips();
+    }
+
 }

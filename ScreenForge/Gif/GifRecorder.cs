@@ -658,7 +658,6 @@ public sealed class GifRecorder : IDisposable, IRecordingSession
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        var frames = options.Frames?.ToList() ?? DrainFramesForExport();
         var delays = options.FrameDelays?.ToList() ?? _frameDelays.ToList();
         var inputs = options.FrameInputs?.ToList() ?? _frameInputs.ToList();
         int width = options.Width ?? _pixelRegion.Width;
@@ -666,20 +665,76 @@ public sealed class GifRecorder : IDisposable, IRecordingSession
         int fps = options.Fps ?? Fps;
         int defaultDelayMs = (int)Math.Round(1000.0 / Math.Max(1, fps));
 
+        List<byte[]>? heldFrames = null;
+        Func<int, byte[]> open;
+        Action<int>? release = null;
+        int count;
+
+        if (options.OpenFrame != null)
+        {
+            if (options.FrameCount is not int frameCount || frameCount < 0)
+                throw new ArgumentException("OpenFrame için FrameCount gerekir.", nameof(options));
+
+            count = frameCount;
+            open = options.OpenFrame;
+            release = options.ReleaseFrame;
+        }
+        else
+        {
+            heldFrames = options.Frames?.ToList() ?? DrainFramesForExport();
+            count = heldFrames.Count;
+            var captured = heldFrames;
+            open = i => captured[i];
+        }
+
+        if (count == 0 || width <= 0 || height <= 0)
+            return;
+
         await Task.Run(() =>
         {
+            int RawDelay(int index) => delays.Count > index && delays[index] > 0 ? delays[index] : defaultDelayMs;
+
+            var elapsedAt = new long[count];
+            long totalMs = 0;
+            for (int i = 0; i < count; i++)
+            {
+                totalMs += RawDelay(i);
+                elapsedAt[i] = totalMs;
+            }
+
             // Kaplamalar delta hesabından ÖNCE uygulanmalı; aksi hâlde çizilen
             // pikseller "değişmedi" sayılıp saydam yazılır.
-            frames = ApplyInputOverlay(frames, inputs, width, height, options, cancellationToken);
-            frames = ApplyOverlaySet(frames, delays, width, height, defaultDelayMs, options, cancellationToken);
+            double scale = _pixelRegion.Width > 0 ? (double)width / _pixelRegion.Width : 1.0;
+            bool drawInput = options.InputOverlay is { HasWork: true } && inputs.Count > 0;
+            bool drawSet = options.Overlays is { HasWork: true };
+            int sampleBytes = width * height * 4;
 
-            var plan = BuildFramesForExport(frames, delays, width, height, defaultDelayMs,
-                options.OptimizeUnchangedPixels, options.ChangeTolerance);
+            byte[] OpenOverlaid(int index)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                byte[] current = open(index);
+                try
+                {
+                    if (drawInput)
+                    {
+                        var input = index < inputs.Count ? inputs[index] : null;
+                        current = InputOverlayRenderer.Apply(current, width, height, input, options.InputOverlay!, scale);
+                    }
 
-            if (plan.Count == 0)
-                return;
+                    if (drawSet)
+                    {
+                        current = Editing.OverlayRenderer.Apply(current, width, height, options.Overlays!,
+                            index, count, elapsedAt[index], totalMs, scale);
+                    }
 
-            cancellationToken.ThrowIfCancellationRequested();
+                    return current;
+                }
+                finally
+                {
+                    // Kaynak önbelleği bırakılır; dönen dizi çağıranda yaşar.
+                    release?.Invoke(index);
+                }
+            }
 
             // Geçici dosyaya yaz, sonra taşı: yarım kalan çıktı hedefi bozmasın.
             string tempPath = path + ".tmp";
@@ -700,16 +755,77 @@ public sealed class GifRecorder : IDisposable, IRecordingSession
                     gif.SetCanvasSize(width, height);
 
                     if (options.UseGlobalPalette)
-                        gif.BuildGlobalPalette(SelectPaletteSamples(frames));
+                    {
+                        var indexes = PaletteSampleIndexes(count);
+                        var merged = GifFile.MergeSamples(indexes.Count, _ => sampleBytes, i => OpenOverlaid(indexes[i]));
+                        gif.BuildGlobalPalette(merged);
+                    }
 
-                    for (int i = 0; i < plan.Count; i++)
+                    // Yazım penceresi: önceki tam kare, geçerli tam kare ve
+                    // henüz yazılmamış (gecikmesi birikebilen) blok.
+                    byte[]? previous = null;
+                    ExportFrame? pending = null;
+
+                    for (int i = 0; i < count; i++)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
 
-                        var frame = plan[i];
-                        gif.AddFrame(frame.Pixels, frame.Rect, frame.Delay, frame.HasTransparency);
-                        progress?.Invoke((double)(i + 1) / plan.Count);
+                        byte[] current = OpenOverlaid(i);
+                        int delay = Math.Clamp(RawDelay(i), 1, MaxDelayMs);
+
+                        if (!options.OptimizeUnchangedPixels || previous == null || previous.Length != current.Length)
+                        {
+                            if (pending != null)
+                                gif.AddFrame(pending.Pixels, pending.Rect, pending.Delay, pending.HasTransparency);
+
+                            pending = new ExportFrame
+                            {
+                                Pixels = current,
+                                Rect = new Int32Rect(0, 0, width, height),
+                                HasTransparency = false,
+                                Delay = delay,
+                            };
+                            previous = current;
+                        }
+                        else
+                        {
+                            var changed = FindChangedBounds(previous, current, width, height, options.ChangeTolerance);
+                            if (changed.IsEmpty)
+                            {
+                                // Aynı kare yeni blok açmaz; süre birikir. Karşılaştırma
+                                // tabanı yine bu kare olur (tolerans birikmesin).
+                                pending!.Delay = Math.Min(MaxDelayMs, pending.Delay + delay);
+                                previous = current;
+                            }
+                            else
+                            {
+                                // Eski bloğu, kırpma tamponu açılmadan yaz ki üçüncü
+                                // tam kareyle üst üste binmesin.
+                                if (pending != null)
+                                {
+                                    gif.AddFrame(pending.Pixels, pending.Rect, pending.Delay, pending.HasTransparency);
+                                    pending = null;
+                                }
+
+                                var (pixels, hasTransparency) = CropAndMask(
+                                    previous, current, width, changed, options.ChangeTolerance);
+
+                                pending = new ExportFrame
+                                {
+                                    Pixels = pixels,
+                                    Rect = changed,
+                                    HasTransparency = hasTransparency,
+                                    Delay = delay,
+                                };
+                                previous = current;
+                            }
+                        }
+
+                        progress?.Invoke((double)(i + 1) / count);
                     }
+
+                    if (pending != null)
+                        gif.AddFrame(pending.Pixels, pending.Rect, pending.Delay, pending.HasTransparency);
                 }
 
                 File.Move(tempPath, path, overwrite: true);
@@ -728,73 +844,22 @@ public sealed class GifRecorder : IDisposable, IRecordingSession
         catch { /* geçici dosya temizliği kritik değil */ }
     }
 
-    /// <summary>
-    /// Tıklama vurgusu ve tuş rozetlerini karelere işler.
-    /// Kaplama gerekmeyen kareler kopyalanmaz, özgün dizi paylaşılır.
-    /// </summary>
-    private List<byte[]> ApplyInputOverlay(List<byte[]> frames, List<FrameInput> inputs,
-        int width, int height, GifExportOptions options, CancellationToken cancellationToken)
-    {
-        var overlay = options.InputOverlay;
-        if (overlay == null || !overlay.HasWork || inputs.Count == 0)
-            return frames;
-
-        // Kaynak boyuttan çıktı boyutuna ölçek — yeniden boyutlandırılmış karelerde
-        // vurgu yarıçapı ve rozet yazısı orantılı kalsın.
-        double scale = _pixelRegion.Width > 0 ? (double)width / _pixelRegion.Width : 1.0;
-
-        var result = new List<byte[]>(frames.Count);
-        for (int i = 0; i < frames.Count; i++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var input = i < inputs.Count ? inputs[i] : null;
-            result.Add(InputOverlayRenderer.Apply(frames[i], width, height, input, overlay, scale));
-        }
-
-        return result;
-    }
-
-    /// <summary>Altyazı, ilerleme göstergesi, kenarlık ve filigranı karelere çizer.</summary>
-    private List<byte[]> ApplyOverlaySet(List<byte[]> frames, List<int> delays,
-        int width, int height, int defaultDelayMs, GifExportOptions options, CancellationToken cancellationToken)
-    {
-        var set = options.Overlays;
-        if (set == null || !set.HasWork || frames.Count == 0)
-            return frames;
-
-        double scale = _pixelRegion.Width > 0 ? (double)width / _pixelRegion.Width : 1.0;
-
-        long total = 0;
-        for (int i = 0; i < frames.Count; i++)
-            total += delays.Count > i && delays[i] > 0 ? delays[i] : defaultDelayMs;
-
-        var result = new List<byte[]>(frames.Count);
-        long elapsed = 0;
-
-        for (int i = 0; i < frames.Count; i++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            elapsed += delays.Count > i && delays[i] > 0 ? delays[i] : defaultDelayMs;
-            result.Add(Editing.OverlayRenderer.Apply(frames[i], width, height, set,
-                i, frames.Count, elapsed, total, scale));
-        }
-
-        return result;
-    }
-
     /// <summary>Global palet için kareleri seyreltir — en fazla 24 kare yeter.</summary>
-    private static List<byte[]> SelectPaletteSamples(List<byte[]> frames)
+    private static List<int> PaletteSampleIndexes(int count)
     {
         const int MaxSamples = 24;
-        if (frames.Count <= MaxSamples)
-            return frames;
+        if (count <= MaxSamples)
+        {
+            var all = new List<int>(Math.Max(0, count));
+            for (int i = 0; i < count; i++)
+                all.Add(i);
+            return all;
+        }
 
-        var samples = new List<byte[]>(MaxSamples);
-        double step = (double)frames.Count / MaxSamples;
+        var samples = new List<int>(MaxSamples);
+        double step = (double)count / MaxSamples;
         for (int i = 0; i < MaxSamples; i++)
-            samples.Add(frames[(int)(i * step)]);
+            samples.Add((int)(i * step));
 
         return samples;
     }
@@ -1001,6 +1066,21 @@ public sealed class GifExportOptions
 {
     /// <summary>Kayıttaki yerine kullanılacak kareler.</summary>
     public IList<byte[]>? Frames { get; init; }
+
+    /// <summary>
+    /// Kareyi yazım anında açar. Verilirse <see cref="Frames"/> kullanılmaz;
+    /// tüm ham kareler aynı anda bellekte tutulmaz.
+    /// </summary>
+    public Func<int, byte[]>? OpenFrame { get; init; }
+
+    /// <summary>
+    /// <see cref="OpenFrame"/> ile açılan karenin kaynak önbelleğini bırakır.
+    /// Dönen dizi, bırakıldıktan sonra da çağıranın tuttuğu referansla geçerlidir.
+    /// </summary>
+    public Action<int>? ReleaseFrame { get; init; }
+
+    /// <summary><see cref="OpenFrame"/> kullanıldığında kare sayısı.</summary>
+    public int? FrameCount { get; init; }
 
     /// <summary>Kare başına gecikme (ms). Verilmezse FPS'ten türetilir.</summary>
     public IList<int>? FrameDelays { get; init; }

@@ -36,14 +36,41 @@ public sealed class EditHistory
     /// <summary>Sırada yinelenecek işlemin türü; yoksa <see langword="null"/>.</summary>
     public EditScope? NextRedo => _redo.Count > 0 ? _redo[^1] : null;
 
-    /// <summary>Yeni bir işlem kaydeder ve yineleme geçmişini geçersiz kılar.</summary>
-    public void Record(EditScope scope)
+    public int CountOf(EditScope scope)
+    {
+        int count = 0;
+        foreach (var item in _undo)
+        {
+            if (item == scope)
+                count++;
+        }
+
+        return count;
+    }
+
+    /// <summary>Yeni bir işlem kaydeder. Tavan aşılırsa düşen en eski kaydı döndürür.</summary>
+    public EditScope? Record(EditScope scope)
     {
         _undo.Add(scope);
         _redo.Clear();
 
-        if (_undo.Count > _limit)
-            _undo.RemoveAt(0);
+        if (_undo.Count <= _limit)
+            return null;
+
+        var dropped = _undo[0];
+        _undo.RemoveAt(0);
+        return dropped;
+    }
+
+    /// <summary>Sıradan düşen belirli türdeki en eski kaydı siler.</summary>
+    public bool RemoveOldest(EditScope scope)
+    {
+        int index = _undo.IndexOf(scope);
+        if (index < 0)
+            return false;
+
+        _undo.RemoveAt(index);
+        return true;
     }
 
     /// <summary>Sıradaki işlemi geri alma listesinden yineleme listesine taşır.</summary>

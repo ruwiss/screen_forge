@@ -69,6 +69,7 @@ public sealed class Scene
     public float Height => Background?.Height ?? CanvasSize.Height;
 
     // ---- Undo/Redo ----
+    public const int UndoLimit = 100;
     private readonly Stack<IUndoableAction> _undo = new();
     private readonly Stack<IUndoableAction> _redo = new();
 
@@ -108,7 +109,23 @@ public sealed class Scene
         action.Do(this);
         _undo.Push(action);
         _redo.Clear();
+        while (_undo.Count > UndoLimit)
+            DropOldestUndo();
         NotifyChanged();
+    }
+
+    /// <summary>Sıradan düşen en eski çizim eylemini sessizce atar.</summary>
+    public bool DropOldestUndo()
+    {
+        if (_undo.Count == 0)
+            return false;
+
+        // Stack.ToArray: [0] en yeni, son eleman en eski.
+        var items = _undo.ToArray();
+        _undo.Clear();
+        for (int i = items.Length - 2; i >= 0; i--)
+            _undo.Push(items[i]);
+        return true;
     }
 
     public void Undo()
@@ -168,10 +185,12 @@ public sealed class Scene
     {
         for (int i = Items.Count - 1; i >= 0; i--)
         {
-            if (HitFilter != null && !HitFilter(Items[i]))
+            var item = Items[i];
+            if (HitFilter != null && !HitFilter(item))
                 continue;
-
-            if (Items[i].HitTest(p)) return Items[i];
+            if (!item.IntersectsHitAabb(p))
+                continue;
+            if (item.HitTest(p)) return item;
         }
 
         return null;

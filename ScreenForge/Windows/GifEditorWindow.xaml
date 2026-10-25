@@ -192,6 +192,14 @@
                                   ToolTip="Ok (A)">
                         <Path Data="{StaticResource IconArrow}" Style="{StaticResource ToolbarIcon}" />
                     </ToggleButton>
+                    <ToggleButton x:Name="ToolLine" Style="{StaticResource EditorRailToggle}"
+                                  ToolTip="Çizgi (L)">
+                        <Path Data="{StaticResource IconLine}" Style="{StaticResource ToolbarIcon}" />
+                    </ToggleButton>
+                    <ToggleButton x:Name="ToolHighlight" Style="{StaticResource EditorRailToggle}"
+                                  ToolTip="Fosfor (H)">
+                        <Path Data="{StaticResource IconHighlighter}" Style="{StaticResource ToolbarIcon}" />
+                    </ToggleButton>
                     <ToggleButton x:Name="ToolPen" Style="{StaticResource EditorRailToggle}"
                                   ToolTip="Kalem (P)">
                         <Path Data="{StaticResource IconPen}" Style="{StaticResource ToolbarIcon}" />

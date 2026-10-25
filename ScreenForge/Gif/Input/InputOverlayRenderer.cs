@@ -1,15 +1,9 @@
-using System.Runtime.InteropServices;
-using DrawingBitmap = System.Drawing.Bitmap;
 using DrawingBrush = System.Drawing.Brush;
 using DrawingColor = System.Drawing.Color;
 using DrawingFont = System.Drawing.Font;
 using DrawingGraphics = System.Drawing.Graphics;
-using DrawingImageLockMode = System.Drawing.Imaging.ImageLockMode;
-using DrawingPixelFormat = System.Drawing.Imaging.PixelFormat;
 using DrawingPoint = System.Drawing.PointF;
-using DrawingRect = System.Drawing.Rectangle;
 using DrawingRectF = System.Drawing.RectangleF;
-using DrawingSize = System.Drawing.SizeF;
 
 namespace ScreenForge.Gif.Input;
 
@@ -96,33 +90,14 @@ internal static class InputOverlayRenderer
         if (!drawClick && !drawCursor && !drawKeys)
             return bgra;
 
-        var output = new byte[bgra.Length];
-        Buffer.BlockCopy(bgra, 0, output, 0, bgra.Length);
-
-        var handle = GCHandle.Alloc(output, GCHandleType.Pinned);
-        try
+        return StraightOverlay.Draw(bgra, width, height, graphics =>
         {
-            using var bitmap = new DrawingBitmap(width, height, width * 4,
-                DrawingPixelFormat.Format32bppArgb, handle.AddrOfPinnedObject());
-            using var graphics = DrawingGraphics.FromImage(bitmap);
-
-            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-
             if (drawClick || drawCursor)
                 DrawHighlight(graphics, input, options, scale);
 
             if (drawKeys)
                 DrawKeyBadge(graphics, input.Keys, width, height, options, scale);
-        }
-        finally
-        {
-            handle.Free();
-        }
-
-        // GDI+ alfayı bozabilir; GIF yolunda tüm pikseller opak olmalı.
-        for (int i = 3; i < output.Length; i += 4) output[i] = 255;
-        return output;
+        });
     }
 
     /// <summary>

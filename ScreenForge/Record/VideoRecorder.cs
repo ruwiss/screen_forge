@@ -137,6 +137,7 @@ public sealed class VideoRecorder : IRecordingSession
             _graceUntilMs = _stopwatch.ElapsedMilliseconds + 1000;
 
         _resumeSignal?.Set();
+        // Join çağıranı grace dolana kadar tutar. UI bunu doğrudan çağırmaz.
         var thread = _thread;
         if (thread != null && thread.IsAlive && thread != Thread.CurrentThread)
             thread.Join(TimeSpan.FromSeconds(6));

@@ -157,6 +157,19 @@ public static class FrameOperations
         return result;
     }
 
+    /// <summary>Bir kareyi verilen indekse taşır. Aralık dışındaysa veya aynı yerdeyse sıra değişmez.</summary>
+    public static List<EditorFrame> MoveTo(IReadOnlyList<EditorFrame> frames, int from, int to)
+    {
+        if (from == to || from < 0 || to < 0 || from >= frames.Count || to >= frames.Count)
+            return frames.ToList();
+
+        var result = frames.ToList();
+        var frame = result[from];
+        result.RemoveAt(from);
+        result.Insert(to, frame);
+        return result;
+    }
+
     /// <summary>Seçili kareleri bir konum sağa taşır.</summary>
     public static List<EditorFrame> MoveRight(IReadOnlyList<EditorFrame> frames, IEnumerable<int> indexes)
     {
@@ -190,6 +203,39 @@ public static class FrameOperations
 
         return MapSelected(frames, indexes,
             f => f.WithDelay(ClampDelay((int)Math.Round(f.Delay * percent / 100.0))));
+    }
+
+    /// <summary>
+    /// GIF graphic-control birimine yuvarlanmış bekleme.
+    /// round(ms/10) santisaniye, en az 1; bekleme = santisaniye × 10.
+    /// </summary>
+    public static int PlaybackDelayMs(int delayMs)
+    {
+        int centiseconds = (int)Math.Round(delayMs / 10.0, MidpointRounding.AwayFromZero);
+        centiseconds = Math.Clamp(centiseconds, 1, ushort.MaxValue);
+        return centiseconds * 10;
+    }
+
+    /// <summary>Gecikmeyi iki parçaya böler; her parça en az 10 ms.</summary>
+    public static (int First, int Second) SplitDelay(int delayMs)
+    {
+        int half = Math.Max(MinDelayMs, delayMs / 2);
+        int rest = Math.Max(MinDelayMs, delayMs - half);
+        return (half, rest);
+    }
+
+    /// <summary>Kareyi hemen ardına kopyalar ve gecikmeyi iki parçaya böler.</summary>
+    public static List<EditorFrame> SplitAt(IReadOnlyList<EditorFrame> frames, int index)
+    {
+        if (index < 0 || index >= frames.Count)
+            return frames.ToList();
+
+        var (first, second) = SplitDelay(frames[index].Delay);
+        var timed = SetDelay(frames, new[] { index }, first);
+        var dup = Duplicate(timed, new[] { index });
+        if (index + 1 < dup.Count && dup[index + 1].Delay != second)
+            dup[index + 1] = dup[index + 1].WithDelay(second);
+        return dup;
     }
 
     /// <summary>Tüm kareleri hedef kare hızına uyacak sabit gecikmeye ayarlar.</summary>

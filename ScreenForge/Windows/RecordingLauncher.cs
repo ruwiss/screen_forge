@@ -68,6 +68,7 @@ internal static class RecordingLauncher
 
     private static void PromptSave(VideoRecorder rec, AppSettings settings)
     {
+        // Stop/Finalize bitmeden gelinmez. OutputPath boşken sonuç penceresi açılmaz.
         if (rec.Failure != null)
         {
             TryDelete(rec.OutputPath);
@@ -78,8 +79,14 @@ internal static class RecordingLauncher
         }
 
         string? path = rec.OutputPath;
+        if (string.IsNullOrEmpty(path))
+        {
+            rec.Dispose();
+            return;
+        }
+
         rec.Dispose();
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        if (!File.Exists(path))
             return;
 
         string nice = Path.Combine(

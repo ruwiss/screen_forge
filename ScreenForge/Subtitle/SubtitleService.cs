@@ -158,6 +158,13 @@ internal sealed class SubtitleService : IDisposable
 
         try
         {
+            var ui = System.Windows.Application.Current?.Dispatcher;
+            ui?.Invoke(() =>
+            {
+                _overlay?.SetHiddenFromCapture(true);
+                _overlay?.KeepOnTop();
+            });
+
             using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(600));
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
@@ -173,14 +180,7 @@ internal sealed class SubtitleService : IDisposable
                     shownSource = null;
                 }
 
-                var ui = System.Windows.Application.Current?.Dispatcher;
-                ui?.Invoke(() =>
-                {
-                    _overlay?.SetHiddenFromCapture(true);
-                    _overlay?.KeepOnTop();
-                });
                 byte[]? frame = grabber.Grab(region);
-                ui?.Invoke(() => _overlay?.SetHiddenFromCapture(false));
                 if (frame == null) continue;
                 SubtitleMath.WriteSamples(frame, region.Width, region.Height, current);
                 bool changed = !hasSample || SubtitleMath.ChangedSamples(previous, current) >= SubtitleMath.ChangeThreshold;
@@ -188,6 +188,14 @@ internal sealed class SubtitleService : IDisposable
                 hasSample = true;
                 if (!changed && shownSource != null)
                     continue;
+
+                if (sub.HasBox && region.IntersectsWith(new Rectangle(sub.BoxX, sub.BoxY, sub.BoxW, sub.BoxH)))
+                {
+                    ui?.Invoke(() => _overlay?.SetHiddenFromCapture(true));
+                    byte[]? clean = grabber.Grab(region);
+                    if (clean != null)
+                        frame = clean;
+                }
 
                 string? text = await SubtitleOcr.RecognizeAsync(frame, region.Width, region.Height, ct)
                     .ConfigureAwait(false);

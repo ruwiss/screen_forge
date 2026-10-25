@@ -60,6 +60,44 @@ public abstract class SceneItem
         return inflated.Contains(local.X, local.Y);
     }
 
+    /// <summary>Dar hit testinin taştığı pay. Döndürme öncesi yerel kutuya eklenir.</summary>
+    protected virtual float HitOutset => Math.Max(StrokeWidth, 6f);
+
+    /// <summary>
+    /// Dünya uzayında şişirilmiş AABB. Kaçırırsa ToLocal / segment testi yok.
+    /// Döndürülmüş öğede kutu, şişirilmiş yerel dikdörtgenin dünyadaki sınırıdır.
+    /// </summary>
+    public virtual bool IntersectsHitAabb(SKPoint p)
+    {
+        float o = HitOutset;
+        float left = Bounds.Left - o, top = Bounds.Top - o, right = Bounds.Right + o, bottom = Bounds.Bottom + o;
+        if (Rotation == 0)
+            return p.X >= left && p.X <= right && p.Y >= top && p.Y <= bottom;
+
+        float rad = Rotation * (float)Math.PI / 180f;
+        float cos = (float)Math.Cos(rad), sin = (float)Math.Sin(rad);
+        float cx = Bounds.MidX, cy = Bounds.MidY;
+        float minX = float.PositiveInfinity, minY = float.PositiveInfinity;
+        float maxX = float.NegativeInfinity, maxY = float.NegativeInfinity;
+        Accumulate(left, top);
+        Accumulate(right, top);
+        Accumulate(right, bottom);
+        Accumulate(left, bottom);
+        // Köşe yuvarlaması gerçek vuruşu AABB dışında bırakmasın.
+        return p.X >= minX - 1f && p.X <= maxX + 1f && p.Y >= minY - 1f && p.Y <= maxY + 1f;
+
+        void Accumulate(float x, float y)
+        {
+            float dx = x - cx, dy = y - cy;
+            float rx = cx + dx * cos - dy * sin;
+            float ry = cy + dx * sin + dy * cos;
+            if (rx < minX) minX = rx;
+            if (ry < minY) minY = ry;
+            if (rx > maxX) maxX = rx;
+            if (ry > maxY) maxY = ry;
+        }
+    }
+
     public virtual void Move(float dx, float dy)
     {
         Bounds = new SKRect(Bounds.Left + dx, Bounds.Top + dy, Bounds.Right + dx, Bounds.Bottom + dy);

@@ -280,7 +280,7 @@ public partial class App : Application
             using (var full = Capture.ScreenCapture.CaptureVirtualScreen(Settings.ShowCursor))
             using (var sk = ToSkBitmap(full))
             {
-                var upload = Editor.ImageExporter.EncodeForUpload(sk);
+                var upload = await Task.Run(() => Editor.ImageExporter.EncodeForUpload(sk)).ConfigureAwait(true);
                 bytes = upload.Bytes;
                 mime = upload.MimeType;
             }

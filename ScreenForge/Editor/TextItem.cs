@@ -40,117 +40,245 @@ public sealed class TextItem : SceneItem
         base.Move(dx, dy);
     }
 
-    private SKFont BuildFont()
+    private DrawCache? _draw;
+
+    private static string[] SplitLines(string text)
     {
-        var style = new SKFontStyle(
-            Bold ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal,
-            SKFontStyleWidth.Normal,
-            Italic ? SKFontStyleSlant.Italic : SKFontStyleSlant.Upright);
-        var typeface = SKTypeface.FromFamilyName(FontFamily, style) ?? SKTypeface.Default;
-        return new SKFont(typeface, FontSize);
+        var normalized = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n');
+        return normalized.Length == 0 ? new[] { "" } : normalized.Split('\n');
     }
 
-    private string[] Lines()
+    private bool DrawCacheMatches(DrawCache c) =>
+        c.Family == (FontFamily ?? "")
+        && c.SizeBits == BitConverter.SingleToInt32Bits(FontSize)
+        && c.Bold == Bold
+        && c.Italic == Italic
+        && c.Text == (Text ?? "")
+        && c.Fill == StrokeColor
+        && c.OpacityBits == BitConverter.SingleToInt32Bits(Opacity)
+        && c.Shadow == Shadow
+        && c.ShadowLevel == ShadowLevel
+        && c.StrokeText == StrokeText
+        && c.StrokeTextColor == StrokeTextColor
+        && c.Ribbon == Ribbon
+        && c.RibbonColor == RibbonColor;
+
+    private DrawCache EnsureDrawCache()
     {
-        var normalized = Text.Replace("\r\n", "\n").Replace('\r', '\n');
-        return normalized.Length == 0 ? new[] { "" } : normalized.Split('\n');
+        if (_draw != null && DrawCacheMatches(_draw))
+            return _draw;
+        _draw?.Dispose();
+        _draw = DrawCache.Create(this);
+        return _draw;
+    }
+
+    private void ApplyMeasuredBounds(DrawCache cache)
+    {
+        float padH = Ribbon ? RibbonPadding : 0;
+        float padV = Ribbon ? RibbonPaddingV : 0;
+        Bounds = new SKRect(
+            Position.X - padH, Position.Y - padV,
+            Position.X + cache.TextSize.Width + padH, Position.Y + cache.TextSize.Height + padV);
     }
 
     /// <summary>Metni ölçer ve Bounds'u günceller (Render öncesi de çağrılır).</summary>
     public SKSize Measure()
     {
-        using var font = BuildFont();
-        var lines = Lines();
-        float lineHeight = font.Spacing;
-        float maxW = 0;
-        foreach (var line in lines)
-        {
-            float w = font.MeasureText(line.Length == 0 ? " " : line);
-            maxW = Math.Max(maxW, w);
-        }
-        float totalH = lineHeight * lines.Length;
-        var size = new SKSize(maxW, totalH);
-
-        float padH = Ribbon ? RibbonPadding : 0;
-        float padV = Ribbon ? RibbonPaddingV : 0;
-        Bounds = new SKRect(
-            Position.X - padH, Position.Y - padV,
-            Position.X + size.Width + padH, Position.Y + size.Height + padV);
-        return size;
+        var cache = EnsureDrawCache();
+        ApplyMeasuredBounds(cache);
+        return cache.TextSize;
     }
 
     public override void Render(SKCanvas canvas)
     {
-        var textSize = Measure();
+        var cache = EnsureDrawCache();
+        ApplyMeasuredBounds(cache);
         canvas.Save();
         ApplyRotation(canvas);
 
-        using var font = BuildFont();
-        var lines = Lines();
-        float lineHeight = font.Spacing;
+        if (Ribbon && Text.Length > 0 && cache.RibbonPaint != null)
+            canvas.DrawRoundRect(Bounds, RibbonRadius, RibbonRadius, cache.RibbonPaint);
 
-        // Şerit arka plan
-        if (Ribbon && Text.Length > 0)
+        float baselineY = Position.Y - cache.Ascent;
+        for (int i = 0; i < cache.Lines.Length; i++)
         {
-            using var ribbonPaint = new SKPaint { Style = SKPaintStyle.Fill, Color = RibbonColor.WithAlpha((byte)(RibbonColor.Alpha * Opacity)), IsAntialias = true };
-            canvas.DrawRoundRect(Bounds, RibbonRadius, RibbonRadius, ribbonPaint);
-        }
-
-        // Metin satırları
-        float baselineY = Position.Y - font.Metrics.Ascent;
-        for (int i = 0; i < lines.Length; i++)
-        {
-            float y = baselineY + i * lineHeight;
-            float lineX = AlignedLineX(lines[i], font, textSize.Width);
-            DrawLine(canvas, lines[i], lineX, y, font);
+            float y = baselineY + i * cache.LineHeight;
+            float lineX = AlignedLineX(cache, i);
+            DrawLine(canvas, cache.Lines[i], lineX, y, cache);
         }
 
         canvas.Restore();
     }
 
-    private float AlignedLineX(string text, SKFont font, float maxWidth)
+    private float AlignedLineX(DrawCache cache, int index)
     {
         if (TextAlignment == TextAlignmentMode.Left) return Position.X;
-        float lineWidth = font.MeasureText(text.Length == 0 ? " " : text);
+        float lineWidth = cache.Widths[index];
+        float maxWidth = cache.TextSize.Width;
         return TextAlignment == TextAlignmentMode.Center
             ? Position.X + (maxWidth - lineWidth) / 2f
             : Position.X + maxWidth - lineWidth;
     }
 
-    private void DrawLine(SKCanvas canvas, string text, float x, float y, SKFont font)
+    private static void DrawLine(SKCanvas canvas, string text, float x, float y, DrawCache cache)
     {
         if (text.Length == 0) return;
 
-        if (Shadow)
-        {
-            float dy, blur; byte alpha;
-            switch (ShadowLevel)
-            {
-                case 0: dy = 1; blur = 2; alpha = (byte)(100 * Opacity); break;
-                case 2: dy = 3; blur = 6; alpha = (byte)(220 * Opacity); break;
-                default: dy = 2; blur = 3; alpha = (byte)(160 * Opacity); break;
-            }
-            using var shadow = new SKPaint { Color = new SKColor(0, 0, 0, alpha), IsAntialias = true };
-            shadow.ImageFilter = SKImageFilter.CreateDropShadow(0, dy, blur, blur, new SKColor(0, 0, 0, alpha));
-            canvas.DrawText(text, x, y, SKTextAlign.Left, font, shadow);
-        }
+        if (cache.ShadowPaint != null)
+            canvas.DrawText(text, x, y, SKTextAlign.Left, cache.Font, cache.ShadowPaint);
 
-        // Kontur
-        if (StrokeText)
-        {
-            using var strokePaint = new SKPaint { Style = SKPaintStyle.Stroke, Color = StrokeTextColor.WithAlpha(AlphaByte), StrokeWidth = Math.Max(2f, FontSize / 12f), IsAntialias = true, StrokeJoin = SKStrokeJoin.Round };
-            canvas.DrawText(text, x, y, SKTextAlign.Left, font, strokePaint);
-        }
+        if (cache.StrokePaint != null)
+            canvas.DrawText(text, x, y, SKTextAlign.Left, cache.Font, cache.StrokePaint);
 
-        // Dolgu (metin rengi = StrokeColor alanını metin rengi olarak kullanır)
-        using var fillPaint = new SKPaint { Style = SKPaintStyle.Fill, Color = StrokeColor.WithAlpha(AlphaByte), IsAntialias = true };
-        canvas.DrawText(text, x, y, SKTextAlign.Left, font, fillPaint);
+        canvas.DrawText(text, x, y, SKTextAlign.Left, cache.Font, cache.FillPaint);
     }
 
     public override bool HitTest(SKPoint p)
     {
         Measure();
         return base.HitTest(p);
+    }
+
+    public override bool IntersectsHitAabb(SKPoint p)
+    {
+        Measure();
+        return base.IntersectsHitAabb(p);
+    }
+
+    /// <summary>Typeface, font, gölge filtresi ve boyalar. Anahtar: aile, punto, kalınlık, italik, metin, renk, opaklık.</summary>
+    private sealed class DrawCache : IDisposable
+    {
+        public SKTypeface Typeface = null!;
+        public bool OwnTypeface;
+        public SKFont Font = null!;
+        public SKPaint? ShadowPaint;
+        public SKPaint FillPaint = null!;
+        public SKPaint? StrokePaint;
+        public SKPaint? RibbonPaint;
+        public string[] Lines = Array.Empty<string>();
+        public float[] Widths = Array.Empty<float>();
+        public float LineHeight;
+        public float Ascent;
+        public SKSize TextSize;
+
+        public string Family = "";
+        public int SizeBits;
+        public bool Bold;
+        public bool Italic;
+        public string Text = "";
+        public SKColor Fill;
+        public int OpacityBits;
+        public bool Shadow;
+        public int ShadowLevel;
+        public bool StrokeText;
+        public SKColor StrokeTextColor;
+        public bool Ribbon;
+        public SKColor RibbonColor;
+
+        public static DrawCache Create(TextItem item)
+        {
+            var style = new SKFontStyle(
+                item.Bold ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal,
+                SKFontStyleWidth.Normal,
+                item.Italic ? SKFontStyleSlant.Italic : SKFontStyleSlant.Upright);
+            var created = SKTypeface.FromFamilyName(item.FontFamily, style);
+            bool own = created != null && !ReferenceEquals(created, SKTypeface.Default);
+            var typeface = own ? created! : SKTypeface.Default;
+            var font = new SKFont(typeface, item.FontSize);
+
+            var lines = SplitLines(item.Text);
+            var widths = new float[lines.Length];
+            float maxW = 0;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                float w = font.MeasureText(lines[i].Length == 0 ? " " : lines[i]);
+                widths[i] = w;
+                if (w > maxW) maxW = w;
+            }
+
+            byte alpha = item.AlphaByte;
+            var fill = new SKPaint { Style = SKPaintStyle.Fill, Color = item.StrokeColor.WithAlpha(alpha), IsAntialias = true };
+
+            SKPaint? shadow = null;
+            if (item.Shadow)
+            {
+                float dy, blur;
+                byte shadowAlpha;
+                switch (item.ShadowLevel)
+                {
+                    case 0: dy = 1; blur = 2; shadowAlpha = (byte)(100 * item.Opacity); break;
+                    case 2: dy = 3; blur = 6; shadowAlpha = (byte)(220 * item.Opacity); break;
+                    default: dy = 2; blur = 3; shadowAlpha = (byte)(160 * item.Opacity); break;
+                }
+                var ink = new SKColor(0, 0, 0, shadowAlpha);
+                shadow = new SKPaint { Color = ink, IsAntialias = true };
+                shadow.ImageFilter = SKImageFilter.CreateDropShadow(0, dy, blur, blur, ink);
+            }
+
+            SKPaint? stroke = null;
+            if (item.StrokeText)
+            {
+                stroke = new SKPaint
+                {
+                    Style = SKPaintStyle.Stroke,
+                    Color = item.StrokeTextColor.WithAlpha(alpha),
+                    StrokeWidth = Math.Max(2f, item.FontSize / 12f),
+                    IsAntialias = true,
+                    StrokeJoin = SKStrokeJoin.Round,
+                };
+            }
+
+            SKPaint? ribbon = null;
+            if (item.Ribbon)
+            {
+                ribbon = new SKPaint
+                {
+                    Style = SKPaintStyle.Fill,
+                    Color = item.RibbonColor.WithAlpha((byte)(item.RibbonColor.Alpha * item.Opacity)),
+                    IsAntialias = true,
+                };
+            }
+
+            return new DrawCache
+            {
+                Typeface = typeface,
+                OwnTypeface = own,
+                Font = font,
+                ShadowPaint = shadow,
+                FillPaint = fill,
+                StrokePaint = stroke,
+                RibbonPaint = ribbon,
+                Lines = lines,
+                Widths = widths,
+                LineHeight = font.Spacing,
+                Ascent = font.Metrics.Ascent,
+                TextSize = new SKSize(maxW, font.Spacing * lines.Length),
+                Family = item.FontFamily ?? "",
+                SizeBits = BitConverter.SingleToInt32Bits(item.FontSize),
+                Bold = item.Bold,
+                Italic = item.Italic,
+                Text = item.Text ?? "",
+                Fill = item.StrokeColor,
+                OpacityBits = BitConverter.SingleToInt32Bits(item.Opacity),
+                Shadow = item.Shadow,
+                ShadowLevel = item.ShadowLevel,
+                StrokeText = item.StrokeText,
+                StrokeTextColor = item.StrokeTextColor,
+                Ribbon = item.Ribbon,
+                RibbonColor = item.RibbonColor,
+            };
+        }
+
+        public void Dispose()
+        {
+            ShadowPaint?.Dispose();
+            FillPaint?.Dispose();
+            StrokePaint?.Dispose();
+            RibbonPaint?.Dispose();
+            Font?.Dispose();
+            if (OwnTypeface)
+                Typeface?.Dispose();
+        }
     }
 
     public override SceneItem Clone()

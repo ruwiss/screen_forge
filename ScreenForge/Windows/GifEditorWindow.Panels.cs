@@ -23,6 +23,8 @@ public sealed partial class GifEditorWindow
 {
     // ─── Kare paneli denetimleri ──────────────────────────────────────────────
     private TextBox? _delayBox;
+    private TextBlock? _delayMixedHint;
+    private string? _delayBoxSyncKey;
     private ComboBox? _delayModeCombo;
     private Slider? _fpsSlider;
     private TextBlock? _fpsLabel;
@@ -103,6 +105,7 @@ public sealed partial class GifEditorWindow
         BuildExportPanel();
         BuildFramePanel();
         BuildOverlayPanel();
+        RebuildObjectPanel();
     }
 
     private void BuildExportPanel()
@@ -211,12 +214,32 @@ public sealed partial class GifEditorWindow
     {
         FramePanel.Children.Add(Header("Süre"));
 
-        _delayBox = NumberBox("100");
+        _delayBox = NumberBox("");
         _delayBox.ToolTip = "Seçili karelerin ekranda kalma süresi (ms)";
+        _delayBox.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Enter)
+                return;
+
+            ApplyDelay(allFrames: false);
+            e.Handled = true;
+        };
         NumericDrag.Attach(_delayBox, 10, 60000, v =>
         {
             _delayBox.Text = ((int)v).ToString();
         }, pixelsPerUnit: 1.0, integer: true);
+
+        _delayMixedHint = new TextBlock
+        {
+            Text = "Hepsine aynı süre",
+            ToolTip = "Hepsine aynı süre",
+            Visibility = Visibility.Collapsed,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(4, 0, 0, 0),
+            FontSize = 10.5,
+            Foreground = (Brush)FindResource("TextMutedBrush"),
+            TextWrapping = TextWrapping.Wrap,
+        };
 
         var applyRow = new StackPanel { Orientation = Orientation.Horizontal };
         applyRow.Children.Add(_delayBox);
@@ -228,8 +251,26 @@ public sealed partial class GifEditorWindow
         var applyAll = ToolButton("Tümü", "Gecikmeyi tüm karelere uygula");
         applyAll.Click += (_, _) => ApplyDelay(allFrames: true);
         applyRow.Children.Add(applyAll);
+        applyRow.Children.Add(_delayMixedHint);
 
         FramePanel.Children.Add(applyRow);
+
+        _delayModeCombo = Combo(
+            ("Öncekine ekle", DelayMergeMode.AddToPrevious),
+            ("Eşit dağıt", DelayMergeMode.Distribute),
+            ("At (kısalt)", DelayMergeMode.Discard));
+        for (int i = 0; i < _delayModeCombo.Items.Count; i++)
+        {
+            if (_delayModeCombo.Items[i] is ComboBoxItem item
+                && item.Tag is DelayMergeMode mode
+                && mode == DelayMergeMode.Discard)
+            {
+                _delayModeCombo.SelectedIndex = i;
+                break;
+            }
+        }
+
+        FramePanel.Children.Add(LabeledRow("Silince", _delayModeCombo));
 
         (_fpsSlider, _fpsLabel) = SliderRow(FramePanel, "FPS", 1, 50, _recorder.Fps,
             "Tüm karelere eşit süre verir");
@@ -241,8 +282,19 @@ public sealed partial class GifEditorWindow
         };
         FramePanel.Children.Add(applyFps);
 
-        (_scaleDelaySlider, _scaleDelayLabel) = SliderRow(FramePanel, "Hız", 10, 400, 100,
-            "%50 iki kat hızlandırır, %200 yavaşlatır");
+        const string speedHint = "%100 aynı süre. %200 süreyi iki katına çıkarır, daha yavaş. %50 yarıya indirir.";
+        var speedLabel = new TextBlock
+        {
+            Text = speedHint,
+            ToolTip = speedHint,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = (Brush)FindResource("TextMutedBrush"),
+            FontSize = 11,
+            Margin = new Thickness(0, 8, 0, 2),
+        };
+        FramePanel.Children.Add(speedLabel);
+        (_scaleDelaySlider, _scaleDelayLabel) = SliderRow(FramePanel, "Hız", 10, 400, 100, speedHint);
+        _scaleDelayLabel.ToolTip = speedHint;
         var applyScale = ToolButton("Hızı uygula", "Seçili karelerin süresini ölçekle");
         applyScale.Click += (_, _) =>
         {
@@ -253,6 +305,16 @@ public sealed partial class GifEditorWindow
         FramePanel.Children.Add(applyScale);
 
         FramePanel.Children.Add(Separator());
+
+        var frameOps = new StackPanel { Orientation = Orientation.Horizontal };
+        var mergeFrames = ToolButton("Birleştir", "Seçili kareleri birleştir");
+        mergeFrames.Click += (_, _) => MergeSelectedFrames();
+        frameOps.Children.Add(mergeFrames);
+        var splitFrame = ToolButton("Böl", "Geçerli kareyi böl");
+        splitFrame.Click += (_, _) => SplitCurrentFrame();
+        frameOps.Children.Add(splitFrame);
+        FramePanel.Children.Add(frameOps);
+
         FramePanel.Children.Add(Header("Dosyayı küçült"));
 
         var dedupeButton = ToolButton("Tekrarlananları sil", "Ardışık aynı kareleri birleştir");
@@ -286,13 +348,6 @@ public sealed partial class GifEditorWindow
 
         // ─── Gelişmiş: varsayılan gizli ───────────────────────────────────────
         var advanced = new StackPanel();
-
-        _delayModeCombo = Combo(
-            ("Öncekine ekle", DelayMergeMode.AddToPrevious),
-            ("Eşit dağıt", DelayMergeMode.Distribute),
-            ("At (kısalt)", DelayMergeMode.Discard));
-        _delayModeCombo.SelectedIndex = 0;
-        advanced.Children.Add(LabeledRow("Silince", _delayModeCombo));
 
         (_similaritySlider, _similarityLabel) = SliderRow(advanced, "Benzerlik", 50, 100, 100,
             "Tekrarlanan sayılmak için gereken en düşük benzerlik. %100 yalnızca birebir aynı kareleri siler");
@@ -471,6 +526,9 @@ public sealed partial class GifEditorWindow
     /// <summary>Girdi verisi yoksa ilgili anahtarları pasifleştirir.</summary>
     private void UpdatePanelState()
     {
+        SyncDelayBox();
+        SyncExportRangeButton();
+
         if (_clickHighlightCheck == null)
             return;
 
@@ -489,7 +547,83 @@ public sealed partial class GifEditorWindow
     }
 
     private DelayMergeMode CurrentDelayMode()
-        => SelectedValue(_delayModeCombo, DelayMergeMode.AddToPrevious);
+        => SelectedValue(_delayModeCombo, DelayMergeMode.Discard);
+
+    /// <summary>
+    /// Süre kutusunu seçili karelerin gerçek gecikmesine çeker.
+    /// Süreler farklıysa kutu boş kalır; yazılan değer uygulanana kadar korunur.
+    /// </summary>
+    private void SyncDelayBox()
+    {
+        if (_delayBox == null)
+            return;
+
+        var indexes = SelectedIndexes()
+            .Where(i => i >= 0 && i < _document.FrameCount)
+            .ToList();
+
+        if (indexes.Count == 0)
+        {
+            if (_delayBoxSyncKey == "#empty")
+                return;
+
+            _delayBoxSyncKey = "#empty";
+            _delayBox.Text = "";
+            _delayBox.ToolTip = "Seçili karelerin ekranda kalma süresi (ms)";
+            ShowDelayMixed(false);
+            return;
+        }
+
+        int first = _document.Frames[indexes[0]].Delay;
+        bool same = indexes.All(i => _document.Frames[i].Delay == first);
+        string key = same
+            ? "s:" + string.Join(',', indexes) + ":" + first.ToString(CultureInfo.InvariantCulture)
+            : "m:" + string.Join(',', indexes.Select(i => _document.Frames[i].Delay.ToString(CultureInfo.InvariantCulture)));
+
+        if (key == _delayBoxSyncKey)
+            return;
+
+        _delayBoxSyncKey = key;
+        if (same)
+        {
+            _delayBox.Text = first.ToString(CultureInfo.InvariantCulture);
+            _delayBox.ToolTip = "Seçili karelerin ekranda kalma süresi (ms)";
+            ShowDelayMixed(false);
+        }
+        else
+        {
+            _delayBox.Text = "";
+            _delayBox.ToolTip = "Hepsine aynı süre";
+            ShowDelayMixed(true);
+        }
+    }
+
+    private void ShowDelayMixed(bool mixed)
+    {
+        if (_delayMixedHint == null)
+            return;
+
+        _delayMixedHint.Visibility = mixed ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>Kısmi aralıkta «12–40 · N kare»; tüm filmde eski kayıt metni.</summary>
+    private string? ExportRangeTitle()
+    {
+        int count = _document.FrameCount;
+        if (count <= 0 || (_rangeStart <= 0 && _rangeEnd >= count - 1))
+            return null;
+
+        int frames = _rangeEnd - _rangeStart + 1;
+        return $"{_rangeStart + 1}–{_rangeEnd + 1} · {frames} kare";
+    }
+
+    private void SyncExportRangeButton()
+    {
+        if (ExportButton == null)
+            return;
+
+        ExportButton.Content = ExportRangeTitle() ?? "GIF Kaydet";
+    }
 
     private void ApplyDelay(bool allFrames)
     {
@@ -497,7 +631,8 @@ public sealed partial class GifEditorWindow
             return;
 
         delay = Math.Clamp(delay, 10, 60000);
-        _delayBox.Text = delay.ToString();
+        _delayBox.Text = delay.ToString(CultureInfo.InvariantCulture);
+        _delayBoxSyncKey = null;
 
         var target = allFrames ? Enumerable.Range(0, _document.FrameCount).ToList() : SelectedIndexes();
         Edit(allFrames ? $"Tüm kareler {delay} ms" : $"{delay} ms",
@@ -1029,6 +1164,9 @@ public sealed partial class GifEditorWindow
             InitialDirectory = Directory.Exists(_settings?.SaveDirectory) ? _settings!.SaveDirectory : null,
         };
 
+        if (ExportRangeTitle() is { } rangeTitle)
+            dialog.Title = rangeTitle;
+
         if (dialog.ShowDialog() != true)
             return;
 
@@ -1054,27 +1192,12 @@ public sealed partial class GifEditorWindow
 
             int outWidth = ParseOr(_widthBox?.Text, _document.Width);
             int outHeight = ParseOr(_heightBox?.Text, _document.Height);
-            bool resize = outWidth != _document.Width || outHeight != _document.Height;
-
-            var pixels = slice.Select(f => f.Pixels).ToList();
-            if (resize)
-            {
-                SetStatus("Yeniden boyutlandırılıyor…");
-                int sw = _document.Width, sh = _document.Height;
-                pixels = await Task.Run(
-                    () => pixels.Select(p => ImageOperations.ResizePixels(p, sw, sh, outWidth, outHeight)).ToList(),
-                    token);
-                SetStatus("Kaydediliyor…");
-            }
-
-            // Çizim katmanları karelere kalıcı yazılmaz; burada işlenir.
-            if (AnnotationCompositor.HasWork(_track))
-            {
-                SetStatus("Katmanlar işleniyor…");
-                int start = _rangeStart;
-                pixels = await Task.Run(() => ComposeForExport(pixels, start, outWidth, outHeight, token), token);
-                SetStatus("Kaydediliyor…");
-            }
+            int sourceWidth = _document.Width;
+            int sourceHeight = _document.Height;
+            bool resize = outWidth != sourceWidth || outHeight != sourceHeight;
+            bool annotate = AnnotationCompositor.HasWork(_track);
+            var track = _track;
+            int rangeStart = _rangeStart;
 
             bool highlightClicks = _clickHighlightCheck?.IsChecked == true;
             bool highlightCursor = _cursorHighlightCheck?.IsChecked == true;
@@ -1083,7 +1206,20 @@ public sealed partial class GifEditorWindow
 
             var options = new GifExportOptions
             {
-                Frames = pixels,
+                // Her kare yazılırken açılır. İlk await'ten önce tüm dilim çözülmez.
+                OpenFrame = index =>
+                {
+                    var frame = slice[index];
+                    byte[] pixels = frame.Pixels;
+                    if (resize)
+                        pixels = ImageOperations.ResizePixels(pixels, sourceWidth, sourceHeight, outWidth, outHeight);
+                    if (annotate)
+                        pixels = AnnotationCompositor.Apply(pixels, outWidth, outHeight, track,
+                            rangeStart + index, sourceWidth, sourceHeight);
+                    return pixels;
+                },
+                ReleaseFrame = index => slice[index].ReleaseDecoded(),
+                FrameCount = slice.Count,
                 FrameDelays = slice.Select(f => f.Delay).ToList(),
                 FrameInputs = slice.Select(f => f.Input).ToList(),
                 Width = outWidth,
@@ -1095,6 +1231,8 @@ public sealed partial class GifEditorWindow
                 Dithering = _ditheringCheck?.IsChecked == true,
                 OptimizeUnchangedPixels = _optimizeCheck?.IsChecked != false,
                 ChangeTolerance = (int)(_toleranceSlider?.Value ?? 0),
+                // Kapalı: Netscape yok, bir kez. Açık: sonsuz döngü.
+                RepeatCount = LoopCheck.IsChecked == true ? 0 : -1,
                 InputOverlay = highlightClicks || highlightCursor || showKeys
                     ? new InputOverlayOptions
                     {
@@ -1375,7 +1513,12 @@ public sealed partial class GifEditorWindow
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var text = new TextBlock { Text = label, Style = (Style)FindResource("EditorFieldLabel") };
+        var text = new TextBlock
+        {
+            Text = label,
+            Style = (Style)FindResource("EditorFieldLabel"),
+            ToolTip = tooltip,
+        };
         Grid.SetColumn(text, 0);
         Grid.SetColumn(valueLabel, 1);
         Grid.SetColumn(slider, 2);

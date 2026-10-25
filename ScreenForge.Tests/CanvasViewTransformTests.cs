@@ -49,4 +49,35 @@ public sealed class CanvasViewTransformTests
         Assert.InRange(origin.X, -0.5, 0.5);
         Assert.InRange(origin.Y, -0.5, 0.5);
     }
+
+    [Fact]
+    public void OffsetForZoomAtPoint_KeepsScenePointUnderCursor()
+    {
+        const double cursorX = 180;
+        const double cursorY = 95;
+        const float oldScale = 1.25f;
+        var oldOffset = new SKPoint(-48, 12);
+        var before = CanvasViewTransform.WpfToScene(
+            cursorX, cursorY, 640, 480, 640, 480, oldScale, oldOffset);
+
+        foreach (float newScale in new[] { 0.5f, 1f, 1.25f, 2.2f, 4f })
+        {
+            var newOffset = CanvasViewTransform.OffsetForZoomAtPoint(
+                cursorX, cursorY, oldScale, oldOffset, newScale);
+            var after = CanvasViewTransform.WpfToScene(
+                cursorX, cursorY, 640, 480, 640, 480, newScale, newOffset);
+
+            Assert.InRange((double)after.X, before.X - 0.05, before.X + 0.05);
+            Assert.InRange((double)after.Y, before.Y - 0.05, before.Y + 0.05);
+        }
+    }
+
+    [Fact]
+    public void OffsetForZoomAtPoint_InvalidScale_KeepsOffset()
+    {
+        var old = new SKPoint(3, -4);
+        Assert.Equal(old, CanvasViewTransform.OffsetForZoomAtPoint(10, 20, 0, old, 2));
+        Assert.Equal(old, CanvasViewTransform.OffsetForZoomAtPoint(10, 20, 1, old, 0));
+        Assert.Equal(old, CanvasViewTransform.OffsetForZoomAtPoint(double.NaN, 20, 1, old, 2));
+    }
 }

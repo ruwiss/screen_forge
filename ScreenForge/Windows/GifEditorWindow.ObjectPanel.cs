@@ -1,7 +1,9 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using ScreenForge.Editor;
+using ScreenForge.Settings;
 using SkiaSharp;
 using WpfColor = System.Windows.Media.Color;
 
@@ -37,7 +39,8 @@ public sealed partial class GifEditorWindow
         var selection = _annotationCanvas?.Selection;
         if (selection is not { Count: > 0 })
         {
-            ObjectProperties.Visibility = Visibility.Collapsed;
+            AddSpanToEndControl();
+            ObjectProperties.Visibility = Visibility.Visible;
             return;
         }
 
@@ -66,6 +69,42 @@ public sealed partial class GifEditorWindow
             AddOpacityControl(items);
         }
         AddOrderControls();
+        AddSeparator();
+        AddSpanToEndControl();
+    }
+
+    /// <summary>Yeni çizimin bu kareden sona kadar yayılması. Varsayılan kapalı.</summary>
+    private bool _spanNewAnnotationsToEnd;
+
+    private void AddSpanToEndControl()
+    {
+        var check = new CheckBox
+        {
+            Content = new TextBlock
+            {
+                Text = "Buradan sona yay",
+                Foreground = (Brush)FindResource("TextMutedBrush"),
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+            IsChecked = _spanNewAnnotationsToEnd,
+            Margin = new Thickness(4, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Focusable = false,
+        };
+
+        check.Checked += (_, _) =>
+        {
+            _spanNewAnnotationsToEnd = true;
+            SetSpanNewAnnotationsToEnd(true);
+        };
+        check.Unchecked += (_, _) =>
+        {
+            _spanNewAnnotationsToEnd = false;
+            SetSpanNewAnnotationsToEnd(false);
+        };
+
+        ObjectPropertyPanel.Children.Add(check);
     }
 
     // ─── Bölümler ─────────────────────────────────────────────────────────────
@@ -158,6 +197,21 @@ public sealed partial class GifEditorWindow
             _toolStyle.FontBold = on;
             CommitObjectChange();
         });
+
+        AddToggle("İtalik", "İtalik", items.OfType<TextItem>().FirstOrDefault()?.Italic ?? _toolStyle.FontItalic, on =>
+        {
+            foreach (var text in items.OfType<TextItem>())
+            {
+                text.Italic = on;
+                text.Measure();
+            }
+
+            _toolStyle.FontItalic = on;
+            RefreshOpenTextBox(items);
+            CommitObjectChange();
+        }, italic: true);
+
+        AddTextAlignmentControls(items);
 
         AddToggle("Şerit", "Arka plan şeridi", items.OfType<TextItem>().FirstOrDefault()?.Ribbon ?? true, on =>
         {
@@ -398,9 +452,69 @@ public sealed partial class GifEditorWindow
         ObjectPropertyPanel.Children.Add(readout);
     }
 
-    private void AddToggle(string text, string tooltip, bool isChecked, Action<bool> apply)
+    private void AddTextAlignmentControls(List<SceneItem> items)
     {
-        var toggle = new System.Windows.Controls.Primitives.ToggleButton
+        var current = items.OfType<TextItem>().FirstOrDefault()?.TextAlignment ?? _toolStyle.TextAlignment;
+        var buttons = new List<ToggleButton>();
+
+        foreach (var mode in new[] { TextAlignmentMode.Left, TextAlignmentMode.Center, TextAlignmentMode.Right })
+        {
+            string label = mode switch
+            {
+                TextAlignmentMode.Center => "Ortala",
+                TextAlignmentMode.Right => "Sağa hizala",
+                _ => "Sola hizala",
+            };
+
+            var toggle = new ToggleButton
+            {
+                Content = label,
+                IsChecked = current == mode,
+                ToolTip = label,
+                Height = 22,
+                Padding = new Thickness(8, 0, 8, 0),
+                MinWidth = 30,
+                Margin = new Thickness(3, 0, 0, 0),
+                Style = (Style)FindResource("EditorToolToggle"),
+                FontSize = 10.5,
+                Foreground = (Brush)FindResource("TextBrush"),
+                Focusable = false,
+            };
+
+            var captured = mode;
+            toggle.Click += (_, _) =>
+            {
+                foreach (var button in buttons)
+                    button.IsChecked = ReferenceEquals(button, toggle);
+
+                foreach (var text in items.OfType<TextItem>())
+                    text.TextAlignment = captured;
+
+                _toolStyle.TextAlignment = captured;
+                RefreshOpenTextBox(items);
+                CommitObjectChange();
+            };
+
+            buttons.Add(toggle);
+            ObjectPropertyPanel.Children.Add(toggle);
+        }
+    }
+
+    /// <summary>Açık satır içi metin kutusunu italik ve hizaya göre yeniler.</summary>
+    private void RefreshOpenTextBox(List<SceneItem> items)
+    {
+        if (_textBox == null || _editingTextItem == null || !items.Contains(_editingTextItem))
+            return;
+
+        _textBox.FontStyle = _editingTextItem.Italic ? FontStyles.Italic : FontStyles.Normal;
+        _textBox.TextAlignment = ToWpfTextAlignment(_editingTextItem.TextAlignment);
+        _editingTextItem.Measure();
+        PlaceTextBox();
+    }
+
+    private void AddToggle(string text, string tooltip, bool isChecked, Action<bool> apply, bool italic = false)
+    {
+        var toggle = new ToggleButton
         {
             Content = text,
             IsChecked = isChecked,
@@ -412,6 +526,8 @@ public sealed partial class GifEditorWindow
             Style = (Style)FindResource("EditorToolToggle"),
             FontSize = 10.5,
             Foreground = (Brush)FindResource("TextBrush"),
+            FontStyle = italic ? FontStyles.Italic : FontStyles.Normal,
+            Focusable = !italic,
         };
 
         toggle.Checked += (_, _) => apply(true);

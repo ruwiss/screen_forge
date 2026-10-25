@@ -54,4 +54,23 @@ internal static class CanvasViewTransform
         float py = sceneY * scale + offset.Y;
         return (px * actualW / paintPxW, py * actualH / paintPxH);
     }
+
+    /// <summary>
+    /// view = sahne * scale + offset. Yeni ölçekte imlecin altındaki sahne noktası aynı kalır.
+    /// actualW == paintPxW iken <see cref="WpfToScene"/> ile aynı uzay (GIF tuvali, DIP).
+    /// </summary>
+    public static SKPoint OffsetForZoomAtPoint(
+        double viewX, double viewY,
+        float oldScale, SKPoint oldOffset,
+        float newScale)
+    {
+        if (!(oldScale > 0) || !(newScale > 0)
+            || double.IsNaN(viewX) || double.IsNaN(viewY)
+            || double.IsInfinity(viewX) || double.IsInfinity(viewY))
+            return oldOffset;
+
+        float sceneX = ((float)viewX - oldOffset.X) / oldScale;
+        float sceneY = ((float)viewY - oldOffset.Y) / oldScale;
+        return new SKPoint((float)viewX - sceneX * newScale, (float)viewY - sceneY * newScale);
+    }
 }

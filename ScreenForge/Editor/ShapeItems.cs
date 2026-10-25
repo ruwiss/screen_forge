@@ -62,6 +62,16 @@ public sealed class EllipseItem : SceneItem
         canvas.Restore();
     }
 
+    protected override float HitOutset
+    {
+        get
+        {
+            // Çerçeve testi d <= 1.3; yarıçap yaklaşık %14 taşar.
+            float half = 0.5f * Math.Max(Bounds.Width, Bounds.Height);
+            return half * 0.141f + 1f;
+        }
+    }
+
     protected override bool HitTestLocal(SKPoint p)
     {
         float rx = Bounds.Width / 2, ry = Bounds.Height / 2;
@@ -388,10 +398,17 @@ public class FreehandItem : SceneItem
         canvas.Restore();
     }
 
+    protected override float HitOutset => Math.Max(StrokeWidth, 8f);
+
     public override bool HitTest(SKPoint p)
     {
+        if (!IntersectsHitAabb(p))
+            return false;
         var local = ToLocal(p);
         float tol = Math.Max(StrokeWidth, 8f);
+        var b = Bounds;
+        if (local.X < b.Left - tol || local.Y < b.Top - tol || local.X > b.Right + tol || local.Y > b.Bottom + tol)
+            return false;
         for (int i = 0; i < Points.Count - 1; i++)
             if (LineItem.Distance2(local, Points[i], Points[i + 1]) <= tol) return true;
         return Points.Count == 1 && SKPoint.Distance(local, Points[0]) <= tol;

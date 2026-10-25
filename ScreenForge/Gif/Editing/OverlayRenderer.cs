@@ -1,11 +1,8 @@
-using System.Runtime.InteropServices;
-using DrawingBitmap = System.Drawing.Bitmap;
 using DrawingBrush = System.Drawing.Brush;
 using DrawingColor = System.Drawing.Color;
 using DrawingFont = System.Drawing.Font;
 using DrawingFontStyle = System.Drawing.FontStyle;
 using DrawingGraphics = System.Drawing.Graphics;
-using DrawingPixelFormat = System.Drawing.Imaging.PixelFormat;
 using DrawingPointF = System.Drawing.PointF;
 using DrawingRectF = System.Drawing.RectangleF;
 using DrawingSolidBrush = System.Drawing.SolidBrush;
@@ -40,19 +37,8 @@ internal static class OverlayRenderer
         if (!set.HasWork || width <= 0 || height <= 0)
             return bgra;
 
-        var output = new byte[bgra.Length];
-        Buffer.BlockCopy(bgra, 0, output, 0, bgra.Length);
-
-        var handle = GCHandle.Alloc(output, GCHandleType.Pinned);
-        try
+        return StraightOverlay.Draw(bgra, width, height, graphics =>
         {
-            using var bitmap = new DrawingBitmap(width, height, width * 4,
-                DrawingPixelFormat.Format32bppArgb, handle.AddrOfPinnedObject());
-            using var graphics = DrawingGraphics.FromImage(bitmap);
-
-            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-
             if (set.Border.HasWork)
                 DrawBorder(graphics, width, height, set.Border, scale);
 
@@ -64,15 +50,7 @@ internal static class OverlayRenderer
 
             if (set.Watermark.HasWork)
                 DrawWatermark(graphics, width, height, set.Watermark, scale);
-        }
-        finally
-        {
-            handle.Free();
-        }
-
-        // GDI+ alfayı bozabilir; GIF yolunda tüm pikseller opak olmalı.
-        for (int i = 3; i < output.Length; i += 4) output[i] = 255;
-        return output;
+        });
     }
 
     // ─── Kenarlık ─────────────────────────────────────────────────────────────

@@ -86,6 +86,8 @@ public partial class CaptureOverlayWindow : Window
     private CancellationTokenSource? _toastCts;
     private Button? _recorderButton;
     private Button? _reverseSearchButton;
+    private bool _exportBusy;
+    private bool _exportCloseAllowed;
     private bool _searchBusy;
     private bool _ocrBusy;
     private CancellationTokenSource? _searchCts;
@@ -305,9 +307,13 @@ public partial class CaptureOverlayWindow : Window
                 _canvas.Tool = EditorTool.Select;
             e.Handled = true;
         }
-        else
+        else if (!_exportBusy)
         {
             Close();
+            e.Handled = true;
+        }
+        else
+        {
             e.Handled = true;
         }
     }
@@ -1259,11 +1265,8 @@ public partial class CaptureOverlayWindow : Window
         canvas.CropRequested += img => canvas.BeginCrop(img);
         canvas.SelectionChanged += () => BuildOptionBar();
         canvas.ToolChanged += () => { SyncToolButtons(); BuildOptionBar(); };
-        // DİKKAT: BeginInvoke(method, priority) params object[] overload'ına düşerse
-        // priority metod argümanı sanılır → TargetParameterCountException (sürüklerken crash).
-        canvas.ItemMoved += () => Dispatcher.BeginInvoke(
-            () => PositionOptionBar(),
-            System.Windows.Threading.DispatcherPriority.Render);
+        // ItemMoved zaten kare başına bir kez gelir; şerit aynı tick'te yerleşir.
+        canvas.ItemMoved += () => PositionOptionBar();
         canvas.SceneCropCommitted += OnSceneCropCommitted;
         canvas.MouseMove += TrackCanvasPointer;
     }
@@ -2367,6 +2370,11 @@ public partial class CaptureOverlayWindow : Window
         try
         {
             byte[] png = await Task.Run(CaptureSelectionPngForSearch).ConfigureAwait(true);
+            if (_exportBusy || !IsLoaded)
+            {
+                _searchBusy = false;
+                return;
+            }
             var toast = new StatusToastWindow();
             toast.ShowBusy("Görsel aranıyor…");
             Hide();
@@ -2429,6 +2437,11 @@ public partial class CaptureOverlayWindow : Window
                     ?? throw new InvalidOperationException("PNG kodlanamadı.");
                 return (pngData.ToArray(), w, h);
             }).ConfigureAwait(true);
+            if (_exportBusy || !IsLoaded)
+            {
+                _ocrBusy = false;
+                return;
+            }
 
             var toast = new StatusToastWindow();
             toast.ShowBusy("Metin çıkarılıyor…");
@@ -3777,7 +3790,7 @@ public partial class CaptureOverlayWindow : Window
     }
 
     // ===================== Serbest mod: öğe kopyala / yapıştır / çoğalt =====================
-    private void CopySelectedItems()
+    private async void CopySelectedItems()
     {
         if (_scene == null || _canvas == null || _canvas.Selection.Count == 0) return;
 
@@ -3786,10 +3799,12 @@ public partial class CaptureOverlayWindow : Window
         _itemClipboard = ordered.Select(s => s.Clone()).ToList();
 
         // Sistem panosuna da PNG koy — başka uygulamaya yapıştırılabilir.
+        // Bitmap UI'da; PNG/DIB encode havuzda, SetClipboardData bu iş parçacığında.
         try
         {
             using var bmp = SceneClipboard.RenderSelectionBitmap(_itemClipboard);
-            ImageExporter.CopyToClipboard(bmp);
+            using var payload = await Task.Run(() => ImageExporter.PrepareClipboardPayload(bmp)).ConfigureAwait(true);
+            payload.Publish();
         }
         catch
         {
@@ -4203,23 +4218,50 @@ public partial class CaptureOverlayWindow : Window
         }
     }
 
-    private bool CopyRendered(bool transparent)
+    private void EnterExportLock()
     {
-        if (_scene == null) return false;
+        _exportBusy = true;
+        Root.IsHitTestVisible = false;
+    }
+
+    private void ExitExportLock()
+    {
+        _exportBusy = false;
+        _exportCloseAllowed = false;
+        if (IsVisible)
+            Root.IsHitTestVisible = true;
+    }
+
+    private void CloseForExport()
+    {
+        _exportCloseAllowed = true;
+        if (IsVisible)
+            Close();
+    }
+
+    private async Task<bool> CopyRendered(bool transparent)
+    {
+        if (_scene == null || _exportBusy) return false;
+        EnterExportLock();
         try
         {
             using var bmp = RenderWithBackground(transparent);
-            ImageExporter.CopyToClipboard(bmp);
+            using var payload = await Task.Run(() => ImageExporter.PrepareClipboardPayload(bmp)).ConfigureAwait(true);
+            if (!IsLoaded)
+                return false;
+            payload.Publish();
             if (_mode == CaptureMode.Free) DoClearScene();
-            Close();
+            CloseForExport();
             return true;
         }
         catch (Exception ex) { MessageBox.Show("Kopyalama başarısız: " + ex.Message); return false; }
+        finally { ExitExportLock(); }
     }
 
-    private bool SaveRendered(bool transparent)
+    private async Task<bool> SaveRendered(bool transparent)
     {
-        if (_scene == null) return false;
+        if (_scene == null || _exportBusy) return false;
+        EnterExportLock();
         try
         {
             var dlg = new Microsoft.Win32.SaveFileDialog
@@ -4233,35 +4275,47 @@ public partial class CaptureOverlayWindow : Window
             {
                 var fmt = transparent ? ImageFormat.Png
                     : dlg.FilterIndex switch { 2 => ImageFormat.Jpeg, 3 => ImageFormat.Webp, _ => ImageFormat.Png };
+                string path = dlg.FileName;
+                int quality = _settings.Quality;
 
                 using var bmp = RenderWithBackground(transparent);
-                using var data = ImageExporter.Encode(bmp, fmt, _settings.Quality);
-                ImageExporter.SaveEncoded(data, dlg.FileName);
+                await Task.Run(() =>
+                {
+                    using var data = ImageExporter.Encode(bmp, fmt, quality);
+                    ImageExporter.SaveEncoded(data, path);
+                }).ConfigureAwait(true);
+                if (!IsLoaded)
+                    return false;
                 if (_mode == CaptureMode.Free) DoClearScene();
-                Close();
+                CloseForExport();
                 return true;
             }
             return false;
         }
         catch (Exception ex) { MessageBox.Show("Kaydetme başarısız: " + ex.Message); return false; }
+        finally { ExitExportLock(); }
     }
 
     private async Task<bool> StartUploadRenderedAsync(bool transparent)
     {
-        if (_scene == null) return false;
+        if (_scene == null || _exportBusy) return false;
 
         byte[] bytes;
         string mime;
+        EnterExportLock();
         try
         {
             using var bmp = RenderWithBackground(transparent);
-            var upload = ImageExporter.EncodeForUpload(bmp, preserveTransparency: transparent);
+            var upload = await Task.Run(() => ImageExporter.EncodeForUpload(bmp, preserveTransparency: transparent)).ConfigureAwait(true);
+            if (!IsLoaded)
+                return false;
             bytes = upload.Bytes;
             mime = upload.MimeType;
+            CloseForExport();
         }
         catch (Exception ex) { MessageBox.Show("Yükleme başarısız: " + ex.Message, "ScreenForge", MessageBoxButton.OK, MessageBoxImage.Warning); return false; }
+        finally { ExitExportLock(); }
 
-        Close();
         bool uploaded = await UploadBytesAsync(bytes, mime);
         if (uploaded && _mode == CaptureMode.Free)
             DoClearScene();
@@ -4312,8 +4366,8 @@ public partial class CaptureOverlayWindow : Window
 
         bool finished = action.Value switch
         {
-            PendingFreeExportAction.Copy => CopyRendered(transparent),
-            PendingFreeExportAction.Save => SaveRendered(transparent),
+            PendingFreeExportAction.Copy => await CopyRendered(transparent),
+            PendingFreeExportAction.Save => await SaveRendered(transparent),
             PendingFreeExportAction.Upload => await StartUploadRenderedAsync(transparent),
             _ => false,
         };
@@ -4332,9 +4386,9 @@ public partial class CaptureOverlayWindow : Window
     private static bool IsTransparentChoice(BackgroundChoice choice)
         => choice is BackgroundChoice.Transparent or BackgroundChoice.CropTransparent;
 
-    private void DoCopy()
+    private async void DoCopy()
     {
-        if (_scene == null || _canvas?.IsSceneCropping == true) return;
+        if (_scene == null || _canvas?.IsSceneCropping == true || _exportBusy) return;
         var choice = AskFreeExportChoice();
         if (choice == null) return;
         if (IsCropChoice(choice.Value))
@@ -4342,12 +4396,12 @@ public partial class CaptureOverlayWindow : Window
             BeginSceneCropUi(PendingFreeExportAction.Copy, IsTransparentChoice(choice.Value));
             return;
         }
-        CopyRendered(IsTransparentChoice(choice.Value));
+        await CopyRendered(IsTransparentChoice(choice.Value));
     }
 
-    private void DoSave()
+    private async void DoSave()
     {
-        if (_scene == null || _canvas?.IsSceneCropping == true) return;
+        if (_scene == null || _canvas?.IsSceneCropping == true || _exportBusy) return;
         var choice = AskFreeExportChoice();
         if (choice == null) return;
         if (IsCropChoice(choice.Value))
@@ -4355,12 +4409,12 @@ public partial class CaptureOverlayWindow : Window
             BeginSceneCropUi(PendingFreeExportAction.Save, IsTransparentChoice(choice.Value));
             return;
         }
-        SaveRendered(IsTransparentChoice(choice.Value));
+        await SaveRendered(IsTransparentChoice(choice.Value));
     }
 
     private async void DoUpload()
     {
-        if (_scene == null || _canvas?.IsSceneCropping == true) return;
+        if (_scene == null || _canvas?.IsSceneCropping == true || _exportBusy) return;
         var choice = AskFreeExportChoice();
         if (choice == null) return;
         if (IsCropChoice(choice.Value))
@@ -4452,6 +4506,13 @@ public partial class CaptureOverlayWindow : Window
             Key.B => EditorTool.Blur, _ => null,
         };
         if (t.HasValue) { _canvas.Tool = t.Value; e.Handled = true; }
+    }
+
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        if (_exportBusy && !_exportCloseAllowed)
+            e.Cancel = true;
+        base.OnClosing(e);
     }
 
     protected override void OnClosed(EventArgs e)

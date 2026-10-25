@@ -22,21 +22,38 @@ public static class ImageExporter
         };
 
         // JPEG saydamlığı desteklemez → beyaz zemine düzleştir.
+        // Pixmap encode, SKImage.FromBitmap'in tam kare kopyasını atlar.
         if (skFormat == SKEncodedImageFormat.Jpeg)
         {
-            using var flat = new SKBitmap(bmp.Width, bmp.Height, SKColorType.Bgra8888, SKAlphaType.Opaque);
-            using (var c = new SKCanvas(flat))
-            {
-                c.Clear(SKColors.White);
-                c.DrawBitmap(bmp, 0, 0);
-            }
-            using var img = SKImage.FromBitmap(flat);
-            return img.Encode(skFormat, q);
+            using var flat = FlattenOnWhite(bmp);
+            return flat.Encode(skFormat, q);
         }
-        else
+
+        return bmp.Encode(skFormat, q);
+    }
+
+    /// <summary>UI iş parçacığına bağlı değil. JPEG beyaz zemine düzleşir.</summary>
+    internal static byte[] EncodeToBytes(SKBitmap bmp, ImageFormat format, int quality)
+    {
+        using var data = Encode(bmp, format, quality)
+            ?? throw new InvalidOperationException("Görüntü kodlanamadı.");
+        return data.ToArray();
+    }
+
+    private static SKBitmap FlattenOnWhite(SKBitmap bmp)
+    {
+        var flat = new SKBitmap(bmp.Width, bmp.Height, SKColorType.Bgra8888, SKAlphaType.Opaque);
+        try
         {
-            using var img = SKImage.FromBitmap(bmp);
-            return img.Encode(skFormat, q);
+            using var c = new SKCanvas(flat);
+            c.Clear(SKColors.White);
+            c.DrawBitmap(bmp, 0, 0);
+            return flat;
+        }
+        catch
+        {
+            flat.Dispose();
+            throw;
         }
     }
 
@@ -109,26 +126,100 @@ public static class ImageExporter
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nuint GlobalSize(nint hMem);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GlobalFree(nint hMem);
+
     private const uint GMEM_MOVEABLE = 0x0002;
     private const uint CF_DIBV5 = 17;
+    private const int DibV5HeaderSize = 124;
+
+    /// <summary>
+    /// PNG encode + DIB unpremultiply. UI'dan bağımsız; <see cref="ClipboardPayload.Publish"/> STA/UI'da kalır.
+    /// Formatlar: CF_DIBV5 (düz alfa), PNG, image/png.
+    /// </summary>
+    internal static ClipboardPayload PrepareClipboardPayload(SKBitmap bmp)
+    {
+        ArgumentNullException.ThrowIfNull(bmp);
+        nint dib = 0, png = 0, imagePng = 0;
+        try
+        {
+            dib = AllocDibV5(bmp);
+            var pngBytes = EncodeToBytes(bmp, ImageFormat.Png, 100);
+            png = AllocMoveable(pngBytes);
+            imagePng = AllocMoveable(pngBytes);
+            if (dib == 0 || png == 0 || imagePng == 0)
+                throw new InvalidOperationException("Pano belleği ayrılamadı.");
+
+            var payload = new ClipboardPayload(dib, png, imagePng);
+            dib = png = imagePng = 0;
+            return payload;
+        }
+        finally
+        {
+            FreeHandle(dib);
+            FreeHandle(png);
+            FreeHandle(imagePng);
+        }
+    }
 
     /// <summary>Win32 clipboard ile CF_DIBV5 (düz alfa) + PNG / image/png koyar.</summary>
     public static void CopyToClipboard(SKBitmap bmp)
     {
-        if (!OpenClipboard(nint.Zero))
-            throw new InvalidOperationException("Pano açılamadı.");
-        try
+        using var payload = PrepareClipboardPayload(bmp);
+        payload.Publish();
+    }
+
+    /// <summary>Hazır HGLOBAL'ler. Publish edilmezse Dispose serbest bırakır.</summary>
+    internal sealed class ClipboardPayload : IDisposable
+    {
+        private nint _dib;
+        private nint _png;
+        private nint _imagePng;
+        private bool _published;
+
+        internal ClipboardPayload(nint dib, nint png, nint imagePng)
         {
-            EmptyClipboard();
-            SetDibV5(bmp);
-            using var pngData = Encode(bmp, ImageFormat.Png, 100);
-            var pngBytes = pngData.ToArray();
-            SetBytesFormat("PNG", pngBytes);
-            SetBytesFormat("image/png", pngBytes);
+            _dib = dib;
+            _png = png;
+            _imagePng = imagePng;
         }
-        finally
+
+        /// <summary>OpenClipboard / SetClipboardData. Yalnızca STA veya UI iş parçacığı.</summary>
+        public void Publish()
         {
-            CloseClipboard();
+            if (_published) return;
+            if (!OpenClipboard(nint.Zero))
+                throw new InvalidOperationException("Pano açılamadı.");
+            try
+            {
+                EmptyClipboard();
+                Give(CF_DIBV5, ref _dib);
+                uint pngFmt = RegisterClipboardFormatW("PNG");
+                if (pngFmt != 0) Give(pngFmt, ref _png);
+                uint mimeFmt = RegisterClipboardFormatW("image/png");
+                if (mimeFmt != 0) Give(mimeFmt, ref _imagePng);
+                _published = true;
+            }
+            finally
+            {
+                CloseClipboard();
+            }
+        }
+
+        public void Dispose()
+        {
+            FreeHandle(_dib);
+            FreeHandle(_png);
+            FreeHandle(_imagePng);
+            _dib = _png = _imagePng = 0;
+        }
+
+        private static void Give(uint format, ref nint handle)
+        {
+            if (handle == nint.Zero || format == 0) return;
+            if (SetClipboardData(format, handle) == nint.Zero)
+                return;
+            handle = nint.Zero;
         }
     }
 
@@ -172,62 +263,117 @@ public static class ImageExporter
         }
     }
 
-    private static unsafe void SetDibV5(SKBitmap bmp)
+    internal static int DibV5ByteCount(int width, int height)
+    {
+        if (width <= 0 || height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(width));
+        long size = (long)DibV5HeaderSize + (long)width * height * 4L;
+        if (size > int.MaxValue)
+            throw new InvalidOperationException("Görüntü pano için çok büyük.");
+        return (int)size;
+    }
+
+    /// <summary>BITMAPV5HEADER + bottom-up düz BGRA. UI'dan bağımsız.</summary>
+    internal static void WriteDibV5(SKBitmap bmp, Span<byte> dest)
     {
         int w = bmp.Width, h = bmp.Height;
-        int stride = w * 4;
-        int pixelSize = stride * h;
-        int headerSize = 124; // BITMAPV5HEADER
+        int size = DibV5ByteCount(w, h);
+        if (dest.Length < size)
+            throw new ArgumentException("DIB tamponu kısa.", nameof(dest));
 
-        var hMem = GlobalAlloc(GMEM_MOVEABLE, (nuint)(headerSize + pixelSize));
-        if (hMem == nint.Zero) return;
+        int pixelSize = size - DibV5HeaderSize;
+        var span = dest.Slice(0, size);
+        span.Clear();
+        using var writer = new MemoryStream(DibV5HeaderSize);
+        using var bw = new BinaryWriter(writer);
+
+        bw.Write(DibV5HeaderSize); // bV5Size
+        bw.Write(w);                // bV5Width
+        bw.Write(h);                // bV5Height (positive = bottom-up)
+        bw.Write((short)1);         // bV5Planes
+        bw.Write((short)32);        // bV5BitCount
+        bw.Write(3);                // bV5Compression = BI_BITFIELDS
+        bw.Write(pixelSize);        // bV5SizeImage
+        bw.Write(0);                // bV5XPelsPerMeter
+        bw.Write(0);                // bV5YPelsPerMeter
+        bw.Write(0);                // bV5ClrUsed
+        bw.Write(0);                // bV5ClrImportant
+        bw.Write(0x00FF0000);       // bV5RedMask
+        bw.Write(0x0000FF00);       // bV5GreenMask
+        bw.Write(0x000000FF);       // bV5BlueMask
+        bw.Write(unchecked((int)0xFF000000)); // bV5AlphaMask
+        bw.Write(0x73524742);       // bV5CSType = "sRGB"
+        bw.Write(new byte[36]);     // bV5Endpoints (CIEXYZTRIPLE)
+        bw.Write(0);                // bV5GammaRed
+        bw.Write(0);                // bV5GammaGreen
+        bw.Write(0);               // bV5GammaBlue
+        bw.Write(0);                // bV5Intent = LCS_GM_IMAGES
+        bw.Write(0);                // bV5ProfileData
+        bw.Write(0);               // bV5ProfileSize
+        bw.Write(0);                // bV5Reserved
+
+        writer.ToArray().CopyTo(span);
+
+        // Pixel data — bottom-up + düz (unpremultiplied) alfa.
+        // Premul DIBV5 birçok uygulamada şeffaf bölgeyi beyaz/siyah gösterir.
+        CopyUnpremultipliedBgraBottomUp(bmp, span.Slice(DibV5HeaderSize));
+    }
+
+    private static unsafe nint AllocDibV5(SKBitmap bmp)
+    {
+        int size = DibV5ByteCount(bmp.Width, bmp.Height);
+        var hMem = GlobalAlloc(GMEM_MOVEABLE, (nuint)size);
+        if (hMem == nint.Zero) return 0;
         var ptr = GlobalLock(hMem);
-        if (ptr == nint.Zero) return;
+        if (ptr == nint.Zero)
+        {
+            GlobalFree(hMem);
+            return 0;
+        }
 
         try
         {
-            var span = new Span<byte>((void*)ptr, headerSize + pixelSize);
-            span.Clear();
-            using var writer = new MemoryStream(headerSize);
-            using var bw = new BinaryWriter(writer);
+            WriteDibV5(bmp, new Span<byte>((void*)ptr, size));
+        }
+        catch
+        {
+            GlobalUnlock(hMem);
+            GlobalFree(hMem);
+            throw;
+        }
 
-            bw.Write(headerSize);       // bV5Size
-            bw.Write(w);                // bV5Width
-            bw.Write(h);                // bV5Height (positive = bottom-up)
-            bw.Write((short)1);         // bV5Planes
-            bw.Write((short)32);        // bV5BitCount
-            bw.Write(3);                // bV5Compression = BI_BITFIELDS
-            bw.Write(pixelSize);        // bV5SizeImage
-            bw.Write(0);                // bV5XPelsPerMeter
-            bw.Write(0);                // bV5YPelsPerMeter
-            bw.Write(0);                // bV5ClrUsed
-            bw.Write(0);                // bV5ClrImportant
-            bw.Write(0x00FF0000);       // bV5RedMask
-            bw.Write(0x0000FF00);       // bV5GreenMask
-            bw.Write(0x000000FF);       // bV5BlueMask
-            bw.Write(unchecked((int)0xFF000000)); // bV5AlphaMask
-            bw.Write(0x73524742);       // bV5CSType = "sRGB"
-            bw.Write(new byte[36]);     // bV5Endpoints (CIEXYZTRIPLE)
-            bw.Write(0);                // bV5GammaRed
-            bw.Write(0);                // bV5GammaGreen
-            bw.Write(0);               // bV5GammaBlue
-            bw.Write(0);                // bV5Intent = LCS_GM_IMAGES
-            bw.Write(0);                // bV5ProfileData
-            bw.Write(0);               // bV5ProfileSize
-            bw.Write(0);                // bV5Reserved
+        GlobalUnlock(hMem);
+        return hMem;
+    }
 
-            writer.ToArray().CopyTo(span);
+    private static unsafe nint AllocMoveable(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length == 0) return 0;
+        var hMem = GlobalAlloc(GMEM_MOVEABLE, (nuint)bytes.Length);
+        if (hMem == nint.Zero) return 0;
+        var ptr = GlobalLock(hMem);
+        if (ptr == nint.Zero)
+        {
+            GlobalFree(hMem);
+            return 0;
+        }
 
-            // Pixel data — bottom-up + düz (unpremultiplied) alfa.
-            // Premul DIBV5 birçok uygulamada şeffaf bölgeyi beyaz/siyah gösterir.
-            CopyUnpremultipliedBgraBottomUp(bmp, span.Slice(headerSize));
+        try
+        {
+            bytes.CopyTo(new Span<byte>((void*)ptr, bytes.Length));
         }
         finally
         {
             GlobalUnlock(hMem);
         }
 
-        SetClipboardData(CF_DIBV5, hMem);
+        return hMem;
+    }
+
+    private static void FreeHandle(nint handle)
+    {
+        if (handle != nint.Zero)
+            GlobalFree(handle);
     }
 
     /// <summary>Premul BGRA → düz BGRA, satırlar alttan üste (DIB).</summary>
@@ -264,28 +410,6 @@ public static class ImageExporter
             dst[i + 2] = (byte)Math.Min(255, (r * 255 + a / 2) / a);
             dst[i + 3] = a;
         }
-    }
-
-    private static void SetBytesFormat(string formatName, byte[] bytes)
-    {
-        uint fmt = RegisterClipboardFormatW(formatName);
-        if (fmt == 0) return;
-
-        var hMem = GlobalAlloc(GMEM_MOVEABLE, (nuint)bytes.Length);
-        if (hMem == nint.Zero) return;
-        var ptr = GlobalLock(hMem);
-        if (ptr == nint.Zero) return;
-
-        try
-        {
-            Marshal.Copy(bytes, 0, ptr, bytes.Length);
-        }
-        finally
-        {
-            GlobalUnlock(hMem);
-        }
-
-        SetClipboardData(fmt, hMem);
     }
 
     /// <summary>Dosyaya kaydeder, tam yolu döner.</summary>

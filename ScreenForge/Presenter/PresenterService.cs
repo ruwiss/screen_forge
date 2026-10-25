@@ -255,8 +255,12 @@ public sealed class PresenterService : IDisposable
                 }
             }
             _renderer.Move(p, Cfg);
+            _overlay?.Redraw();
+            return;
         }
-        _overlay?.Redraw();
+
+        if (_spotlightOn || _renderer.SpotlightAmount > 0.01f)
+            _overlay?.Redraw();
     }
 
     private void OnEnd(SKPoint p)
@@ -298,14 +302,8 @@ public sealed class PresenterService : IDisposable
             }
         }
 
-        float targetSpot = _spotlightOn ? 1f : 0f;
-        float spotSpeed = 0.42f;
-        _renderer.SpotlightAmount += (targetSpot - _renderer.SpotlightAmount) * spotSpeed;
-        if (Math.Abs(_renderer.SpotlightAmount - targetSpot) < 0.01f)
-            _renderer.SpotlightAmount = targetSpot;
-
-        bool drawDirty = _renderer.Tick(Cfg);
-        if (drawDirty || _renderer.Tool != PresenterTool.None || _spotlightOn)
+        // Araç seçili olmak tek başına kare değiştirmez. Tam Flush yalnız Tick kirliyken.
+        if (_renderer.Tick(Cfg))
             _overlay.Redraw();
 
         if (!_exiting && ShouldIdleClose())
