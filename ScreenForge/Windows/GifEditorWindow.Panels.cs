@@ -1246,8 +1246,9 @@ public sealed partial class GifEditorWindow
             };
 
             await _recorder.SaveAsync(dialog.FileName, options, progress: p =>
-                Dispatcher.Invoke(() =>
+                Dispatcher.BeginInvoke(() =>
                 {
+                    if (!IsLoaded) return;
                     ExportProgress.Value = p * 100;
                     SetStatus($"Kaydediliyor… %{p * 100:0}");
                 }), token);

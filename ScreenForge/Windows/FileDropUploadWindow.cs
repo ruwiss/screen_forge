@@ -267,7 +267,7 @@ public sealed class FileDropUploadWindow
 
             IUploadProvider provider = new LitterboxUploadProvider();
             var result = await provider.UploadAsync(bytes, mime, p =>
-                Application.Current.Dispatcher.Invoke(() => toast?.ReportProgress(p)), Path.GetFileName(path));
+                toast?.ReportProgress(p), Path.GetFileName(path));
 
             await Application.Current.Dispatcher.InvokeAsync(() =>
             {

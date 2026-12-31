@@ -1,7 +1,5 @@
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
-using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using ShapePath = System.Windows.Shapes.Path;
@@ -15,21 +13,6 @@ public readonly record struct QuickTranslatePrepared(string Text, string SourceL
 
 public partial class QuickTranslateWindow : Window
 {
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
-
-    [DllImport("user32.dll")]
-    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-
-    [DllImport("kernel32.dll")]
-    private static extern uint GetCurrentThreadId();
-
     private readonly AppSettings _settings;
     private readonly DispatcherTimer _debounce;
     private readonly DispatcherTimer _copyReset;
@@ -106,27 +89,7 @@ public partial class QuickTranslateWindow : Window
     /// </remarks>
     private void ForceForeground()
     {
-        try
-        {
-            IntPtr hwnd = new WindowInteropHelper(this).Handle;
-            if (hwnd == IntPtr.Zero)
-                return;
-
-            uint foreignThread = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero);
-            uint ownThread = GetCurrentThreadId();
-            bool attached = foreignThread != 0 && foreignThread != ownThread
-                && AttachThreadInput(ownThread, foreignThread, true);
-
-            Activate();
-            SetForegroundWindow(hwnd);
-
-            if (attached)
-                AttachThreadInput(ownThread, foreignThread, false);
-        }
-        catch
-        {
-            Activate();
-        }
+        WindowFocusHelper.TryBringToFront(this, keepTopmost: true);
     }
 
     public void FocusExisting()
@@ -363,7 +326,7 @@ public partial class QuickTranslateWindow : Window
 
             ShowPrepared(prepared.Value);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || id != _requestId)
         {
             // Yeni yazım / kapanış.
         }

@@ -216,7 +216,7 @@ public sealed class RecordingOverlayWindow
         barStack.Children.Add(stopBtn);
 
         double barLeft = SystemParameters.VirtualScreenLeft + _dipRegion.Left;
-        double barTop = SystemParameters.VirtualScreenTop + Math.Max(4, _dipRegion.Top - 44);
+        double barTop = SystemParameters.VirtualScreenTop + _dipRegion.Top - 44;
 
         var barWin = new Window
         {
@@ -250,6 +250,7 @@ public sealed class RecordingOverlayWindow
         }
 
         bool stopping = false;
+        bool restarting = false;
         // Video Stop bitene kadar kapanış iptal. Erken gizlenirse grace karesi yanlış yakalanır.
         bool closeAllowed = false;
 
@@ -266,7 +267,7 @@ public sealed class RecordingOverlayWindow
 
         void TogglePause()
         {
-            if (stopping) return;
+            if (stopping || restarting) return;
             if (_session.IsPaused) _session.Resume();
             else _session.Pause();
             UpdateRecordingVisuals();
@@ -274,27 +275,20 @@ public sealed class RecordingOverlayWindow
 
         void DoStop()
         {
-            if (stopping) return;
+            if (stopping || restarting) return;
             stopping = true;
             _session.LimitReached -= OnLimitReached;
 
-            if (_kind == RecordingKind.Video)
-            {
-                // Grace 1 sn Stop'un içinde. Çerçeve Join/Finalize bitene kadar açık kalır.
-                stopBtn.Content = "Duruyor";
-                stopBtn.IsEnabled = false;
-                pauseBtn.IsEnabled = false;
-                restartBtn.IsEnabled = false;
-                stopBtn.Opacity = 0.45;
-                pauseBtn.Opacity = 0.45;
-                restartBtn.Opacity = 0.45;
-                barWin.UpdateLayout();
-                StopVideoOffUi(barWin.Dispatcher, () => _session.Stop(), FinishStopUi);
-                return;
-            }
-
-            _session.Stop();
-            FinishStopUi();
+            // Hem video (15s Join) hem GIF (2s Join) durdurması arayüz iş parçacığını kilitlemesin.
+            stopBtn.Content = "Duruyor";
+            stopBtn.IsEnabled = false;
+            pauseBtn.IsEnabled = false;
+            restartBtn.IsEnabled = false;
+            stopBtn.Opacity = 0.45;
+            pauseBtn.Opacity = 0.45;
+            restartBtn.Opacity = 0.45;
+            barWin.UpdateLayout();
+            StopVideoOffUi(barWin.Dispatcher, () => _session.Stop(), FinishStopUi);
         }
 
         void FinishStopUi()
@@ -329,13 +323,29 @@ public sealed class RecordingOverlayWindow
         _session.LimitReached += OnLimitReached;
         pauseBtn.Click += (_, _) => TogglePause();
         stopBtn.Click += (_, _) => DoStop();
-        restartBtn.Click += (_, _) =>
+        restartBtn.Click += async (_, _) =>
         {
-            if (stopping) return;
+            if (stopping || restarting) return;
+            restarting = true;
             restartBtn.IsEnabled = false;
-            try { _session.Restart(); }
-            finally { if (!stopping) restartBtn.IsEnabled = true; }
-            UpdateRecordingVisuals();
+            pauseBtn.IsEnabled = false;
+            stopBtn.IsEnabled = false;
+            try
+            {
+                await Task.Run(() => _session.Restart()).ConfigureAwait(true);
+            }
+            catch { /* oturum kendi hatasını yönetir */ }
+            finally
+            {
+                restarting = false;
+                if (!stopping)
+                {
+                    restartBtn.IsEnabled = true;
+                    pauseBtn.IsEnabled = true;
+                    stopBtn.IsEnabled = true;
+                    UpdateRecordingVisuals();
+                }
+            }
         };
         barWin.KeyDown += (_, e) =>
         {
@@ -412,7 +422,33 @@ public sealed class RecordingOverlayWindow
                 var pt = barWin.PointToScreen(new Point(0, 0));
                 ChromeScale.Apply(barStack, ChromeScale.ForScreenPoint(barWin, (int)pt.X, (int)pt.Y));
                 barWin.UpdateLayout();
-                barWin.Top = SystemParameters.VirtualScreenTop + Math.Max(4, _dipRegion.Top - barWin.ActualHeight - 4);
+
+                // Kayıt bölgesinin bulunduğu fiziksel monitör çalışma alanına sığdır (negatif/ofsetli monitörde boşluğa düşmesin).
+                var dpi = VisualTreeHelper.GetDpi(barWin);
+                double sx = Math.Max(0.01, dpi.DpiScaleX);
+                double sy = Math.Max(0.01, dpi.DpiScaleY);
+                double regionScreenLeft = SystemParameters.VirtualScreenLeft + _dipRegion.Left;
+                double regionScreenTop = SystemParameters.VirtualScreenTop + _dipRegion.Top;
+                double regionScreenBottom = regionScreenTop + _dipRegion.Height;
+                var monWorkPx = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(
+                    (int)Math.Round((regionScreenLeft + _dipRegion.Width / 2) * sx),
+                    (int)Math.Round((regionScreenTop + _dipRegion.Height / 2) * sy))).WorkingArea;
+                var monWorkDip = new Rect(
+                    monWorkPx.Left / sx,
+                    monWorkPx.Top / sy,
+                    monWorkPx.Width / sx,
+                    monWorkPx.Height / sy);
+
+                var barSize = ChromeScale.LayoutSize(barStack);
+                double bw = barSize.Width > 0 ? barSize.Width : barWin.ActualWidth;
+                double bh = barSize.Height > 0 ? barSize.Height : barWin.ActualHeight;
+                var placed = PlaceBarInMonitorWorkArea(
+                    new Rect(regionScreenLeft, regionScreenTop, _dipRegion.Width, regionScreenBottom - regionScreenTop),
+                    bw,
+                    bh,
+                    monWorkDip);
+                barWin.Left = placed.X;
+                barWin.Top = placed.Y;
             }
             catch { /* ölçek başarısızsa varsayılan konum kalır */ }
 
@@ -480,6 +516,35 @@ public sealed class RecordingOverlayWindow
                 // Dispatcher kapanmışsa pencere de gidiyor.
             }
         });
+    }
+
+    /// <summary>
+    /// Kayıt araç çubuğunu kayıt bölgesinin bulunduğu fiziksel monitör çalışma alanı içinde konumlar.
+    /// Öncelikle üstüne, sığmazsa altına, o da sığmazsa monitör çalışma alanı içine hizalar.
+    /// </summary>
+    internal static Point PlaceBarInMonitorWorkArea(Rect regionScreenDip, double barW, double barH, Rect monitorWorkDip)
+    {
+        const double gap = 4;
+        double safeW = Math.Max(1, barW);
+        double safeH = Math.Max(1, barH);
+        double minX = monitorWorkDip.Left + gap;
+        double maxX = Math.Max(minX, monitorWorkDip.Right - safeW - gap);
+        double x = Math.Clamp(regionScreenDip.Left, minX, maxX);
+
+        double aboveY = regionScreenDip.Top - safeH - gap;
+        double belowY = regionScreenDip.Bottom + gap;
+        double minY = monitorWorkDip.Top + gap;
+        double maxY = Math.Max(minY, monitorWorkDip.Bottom - safeH - gap);
+
+        double y;
+        if (aboveY >= minY)
+            y = Math.Min(aboveY, maxY);
+        else if (belowY + safeH <= monitorWorkDip.Bottom - gap)
+            y = Math.Max(belowY, minY);
+        else
+            y = Math.Clamp(regionScreenDip.Top + gap, minY, maxY);
+
+        return new Point(Math.Round(x), Math.Round(y));
     }
 
     private static bool IsDown(int virtualKey) => (GetAsyncKeyState(virtualKey) & 0x8000) != 0;

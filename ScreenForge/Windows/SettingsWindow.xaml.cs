@@ -156,17 +156,18 @@ public partial class SettingsWindow : Window
 
         if (data.vkCode == 0x1B)
         {
-            Dispatcher.Invoke(() => FinishRecording(true));
+            Dispatcher.BeginInvoke(() => FinishRecording(true));
             return new IntPtr(1);
         }
 
         var keyName = GetKeyName(data.vkCode, data.scanCode);
-        Dispatcher.Invoke(() =>
+        var mods = ReadCurrentModifiers();
+        Dispatcher.BeginInvoke(() =>
         {
             if (_recConfig == null)
                 return;
 
-            _recConfig.Modifiers = ReadCurrentModifiers();
+            _recConfig.Modifiers = mods;
             _recConfig.Key = keyName;
             FinishRecording(false);
         });

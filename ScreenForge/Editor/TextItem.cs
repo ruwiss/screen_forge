@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using SkiaSharp;
 using ScreenForge.Settings;
 
@@ -148,8 +149,22 @@ public sealed class TextItem : SceneItem
     /// <summary>Typeface, font, gölge filtresi ve boyalar. Anahtar: aile, punto, kalınlık, italik, metin, renk, opaklık.</summary>
     private sealed class DrawCache : IDisposable
     {
+        private static readonly ConcurrentDictionary<(string Family, bool Bold, bool Italic), SKTypeface> TypefaceCache = new();
+
+        private static SKTypeface GetOrCreateTypeface(string? family, bool bold, bool italic)
+        {
+            string keyFamily = family ?? "";
+            return TypefaceCache.GetOrAdd((keyFamily, bold, italic), static key =>
+            {
+                var style = new SKFontStyle(
+                    key.Bold ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal,
+                    SKFontStyleWidth.Normal,
+                    key.Italic ? SKFontStyleSlant.Italic : SKFontStyleSlant.Upright);
+                return SKTypeface.FromFamilyName(key.Family, style) ?? SKTypeface.Default;
+            });
+        }
+
         public SKTypeface Typeface = null!;
-        public bool OwnTypeface;
         public SKFont Font = null!;
         public SKPaint? ShadowPaint;
         public SKPaint FillPaint = null!;
@@ -177,13 +192,7 @@ public sealed class TextItem : SceneItem
 
         public static DrawCache Create(TextItem item)
         {
-            var style = new SKFontStyle(
-                item.Bold ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal,
-                SKFontStyleWidth.Normal,
-                item.Italic ? SKFontStyleSlant.Italic : SKFontStyleSlant.Upright);
-            var created = SKTypeface.FromFamilyName(item.FontFamily, style);
-            bool own = created != null && !ReferenceEquals(created, SKTypeface.Default);
-            var typeface = own ? created! : SKTypeface.Default;
+            var typeface = GetOrCreateTypeface(item.FontFamily, item.Bold, item.Italic);
             var font = new SKFont(typeface, item.FontSize);
 
             var lines = SplitLines(item.Text);
@@ -242,7 +251,6 @@ public sealed class TextItem : SceneItem
             return new DrawCache
             {
                 Typeface = typeface,
-                OwnTypeface = own,
                 Font = font,
                 ShadowPaint = shadow,
                 FillPaint = fill,
@@ -276,8 +284,6 @@ public sealed class TextItem : SceneItem
             StrokePaint?.Dispose();
             RibbonPaint?.Dispose();
             Font?.Dispose();
-            if (OwnTypeface)
-                Typeface?.Dispose();
         }
     }
 

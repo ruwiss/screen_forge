@@ -110,8 +110,14 @@ public abstract class SceneItem
             canvas.RotateDegrees(Rotation, Center.X, Center.Y);
     }
 
-    /// <summary>Undo için derin kopya.</summary>
+    /// <summary>Kopyala/çoğalt için derin kopya.</summary>
     public abstract SceneItem Clone();
+
+    /// <summary>
+    /// Taşıma/boyutlandırma/undo anlık görüntüsü. Varsayılan olarak <see cref="Clone"/> ile aynıdır;
+    /// değişmeyen ağır piksel verisi olan öğeler (ImageItem) piksel kopyalamadan referans paylaşır.
+    /// </summary>
+    public virtual SceneItem CloneForSnapshot() => Clone();
 
     protected void CopyBaseTo(SceneItem t)
     {

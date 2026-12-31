@@ -36,8 +36,10 @@ public partial class UploadToastWindow : Window
 
     public void ReportProgress(double value)
     {
-        Dispatcher.Invoke(() =>
+        if (Dispatcher.HasShutdownStarted) return;
+        Dispatcher.BeginInvoke(() =>
         {
+            if (!IsLoaded) return;
             var v = Math.Clamp(value, 0, 1);
             var anim = new DoubleAnimation(ProgressScale.ScaleX, v, TimeSpan.FromMilliseconds(150))
             { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
@@ -48,8 +50,10 @@ public partial class UploadToastWindow : Window
 
     public void ShowResult(string url)
     {
-        Dispatcher.Invoke(() =>
+        if (Dispatcher.HasShutdownStarted) return;
+        Dispatcher.BeginInvoke(() =>
         {
+            if (!IsLoaded) return;
             _url = url;
             TitleText.Text = "Yüklendi";
             PercentText.Visibility = Visibility.Collapsed;
@@ -70,8 +74,10 @@ public partial class UploadToastWindow : Window
 
     public void SetCopied()
     {
-        Dispatcher.Invoke(() =>
+        if (Dispatcher.HasShutdownStarted) return;
+        Dispatcher.BeginInvoke(() =>
         {
+            if (!IsLoaded) return;
             TitleText.Text = "Bağlantı kopyalandı";
             BtnCopyLink.Content = "Kopyalandı";
             BtnCopyLink.IsEnabled = false;

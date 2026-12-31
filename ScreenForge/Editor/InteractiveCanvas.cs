@@ -91,6 +91,7 @@ public sealed class InteractiveCanvas : SKElement
     public bool IsCropping => _cropTarget != null;
 
     // Sahne-düzeyi kırpma (serbest mod)
+    private const float MinSceneCropSize = 8f;
     private bool _sceneCropping;
     private SKRect _sceneCropRect;
     private bool _sceneCropDragging;
@@ -216,20 +217,46 @@ public sealed class InteractiveCanvas : SKElement
         };
     }
 
-    // Frame limiter: dirty flag + CompositionTarget.Rendering → monitör refresh'e sync
+    // Frame limiter: dirty flag + CompositionTarget.Rendering → monitör refresh'e sync.
+    // Boştayken kancayı bırakarak 60-144 Hz gereksiz WPF tetiklemesini keser.
     private bool _dirty;
     private bool _itemMovedNote;
+    private bool _renderingHooked;
+
+    private void EnsureRenderingHook()
+    {
+        if (_renderingHooked || _detached)
+            return;
+        _renderingHooked = true;
+        System.Windows.Media.CompositionTarget.Rendering += OnRenderingTick;
+    }
+
+    private void ReleaseRenderingHook()
+    {
+        if (!_renderingHooked)
+            return;
+        _renderingHooked = false;
+        System.Windows.Media.CompositionTarget.Rendering -= OnRenderingTick;
+    }
 
     private new void InvalidateVisual()
     {
         _dirty = true;
+        EnsureRenderingHook();
     }
+
+    /// <summary>Canlı metin yazımı gibi durumlarda yalnızca üst katmanı yeniden boyar.</summary>
+    internal void RequestRepaint() => InvalidateVisual();
+
+    /// <summary>Canlı düzenlenen öğe (ör. inline metin). Arka katmanı bozmadan üstte çizilir.</summary>
+    internal SceneItem? ActiveEditItem { get; set; }
 
     private bool _itemMovedQueued;
 
     private void NoteItemMoved()
     {
         _itemMovedNote = true;
+        EnsureRenderingHook();
         if (_itemMovedQueued)
             return;
         _itemMovedQueued = true;
@@ -250,7 +277,13 @@ public sealed class InteractiveCanvas : SKElement
     private void OnRenderingTick(object? sender, EventArgs e)
     {
         PublishItemMoved();
-        if (_dirty) { _dirty = false; base.InvalidateVisual(); }
+        if (_dirty)
+        {
+            _dirty = false;
+            base.InvalidateVisual();
+        }
+        if (!_dirty && !_itemMovedNote)
+            ReleaseRenderingHook();
     }
 
     public InteractiveCanvas(Scene scene, ToolStyleMemory style)
@@ -261,7 +294,6 @@ public sealed class InteractiveCanvas : SKElement
         Scene.SelectionRestore += OnSelectionRestore;
         Focusable = true;
         ClipToBounds = true;
-        System.Windows.Media.CompositionTarget.Rendering += OnRenderingTick;
         Unloaded += (_, _) => Detach();
     }
 
@@ -303,7 +335,7 @@ public sealed class InteractiveCanvas : SKElement
         if (_detached)
             return;
         _detached = true;
-        System.Windows.Media.CompositionTarget.Rendering -= OnRenderingTick;
+        ReleaseRenderingHook();
         Scene.Changed -= OnSceneChanged;
         Scene.SelectionRestore -= OnSelectionRestore;
         _itemMovedNote = false;
@@ -666,7 +698,7 @@ public sealed class InteractiveCanvas : SKElement
         if (_sceneCropping)
         {
             _sceneCropDragging = true;
-            bool hasRect = _sceneCropRect.Width >= 4 && _sceneCropRect.Height >= 4;
+            bool hasRect = _sceneCropRect.Width >= MinSceneCropSize && _sceneCropRect.Height >= MinSceneCropSize;
             if (hasRect)
             {
                 int h = HitSceneCropHandle(p);
@@ -718,7 +750,7 @@ public sealed class InteractiveCanvas : SKElement
                     _groupResize = true;
                     _activeHandle = gh;
                     _groupStartBounds = SelectionBounds();
-                    _beforeStates = Selection.Select(s => s.Clone()).ToList();
+                    _beforeStates = Selection.Select(s => s.CloneForSnapshot()).ToList();
                     BeginBlurDragPreview();
                     return;
                 }
@@ -742,7 +774,7 @@ public sealed class InteractiveCanvas : SKElement
             {
                 if (!Selection.Contains(hit)) SetSelection(hit);
                 _moving = true;
-                _beforeStates = Selection.Select(s => s.Clone()).ToList();
+                _beforeStates = Selection.Select(s => s.CloneForSnapshot()).ToList();
                 BeginBlurDragPreview();
                 InvalidateVisual();
                 return;
@@ -752,7 +784,7 @@ public sealed class InteractiveCanvas : SKElement
             if (SelectedItem != null && SelectedItem.Bounds.Contains(p.X, p.Y))
             {
                 _moving = true;
-                _beforeStates = Selection.Select(s => s.Clone()).ToList();
+                _beforeStates = Selection.Select(s => s.CloneForSnapshot()).ToList();
                 BeginBlurDragPreview();
                 InvalidateVisual();
                 return;
@@ -790,7 +822,7 @@ public sealed class InteractiveCanvas : SKElement
             if (SKPoint.Distance(p, arrowHit.BendHandlePos) <= bendTol)
             {
                 _activeHandle = 8;
-                _beforeState = SelectedItem.Clone();
+                _beforeState = SelectedItem.CloneForSnapshot();
                 return true;
             }
         }
@@ -801,7 +833,7 @@ public sealed class InteractiveCanvas : SKElement
             if (SKPoint.Distance(p, rotPos) <= rotTol)
             {
                 _activeHandle = 10;
-                _beforeState = SelectedItem.Clone();
+                _beforeState = SelectedItem.CloneForSnapshot();
                 return true;
             }
         }
@@ -818,7 +850,7 @@ public sealed class InteractiveCanvas : SKElement
                 if (SKPoint.Distance(p, crPt) <= crTol)
                 {
                     _activeHandle = 9;
-                    _beforeState = SelectedItem.Clone();
+                    _beforeState = SelectedItem.CloneForSnapshot();
                     return true;
                 }
             }
@@ -827,7 +859,7 @@ public sealed class InteractiveCanvas : SKElement
         _activeHandle = HitHandle(p);
         if (_activeHandle >= 0)
         {
-            _beforeState = SelectedItem.Clone();
+            _beforeState = SelectedItem.CloneForSnapshot();
             BeginBlurDragPreview();
             return true;
         }
@@ -836,7 +868,7 @@ public sealed class InteractiveCanvas : SKElement
         if (SelectedItem.HitTest(p) || SelectedItem.Bounds.Contains(p.X, p.Y))
         {
             _moving = true;
-            _beforeStates = Selection.Select(s => s.Clone()).ToList();
+            _beforeStates = Selection.Select(s => s.CloneForSnapshot()).ToList();
             BeginBlurDragPreview();
             InvalidateVisual();
             return true;
@@ -1022,11 +1054,11 @@ public sealed class InteractiveCanvas : SKElement
 
             if (_activeHandle is 8 or 9 or 10 && _beforeState != null && SelectedItem != null)
             {
-                Scene.Apply(new ModifyItemAction(SelectedItem, _beforeState, SelectedItem.Clone()));
+                Scene.Apply(new ModifyItemAction(SelectedItem, _beforeState, SelectedItem.CloneForSnapshot()));
             }
             else if (_activeHandle >= 0 && _activeHandle < 8 && Selection.Count == 1 && _beforeState != null)
             {
-                Scene.Apply(new ModifyItemAction(SelectedItem!, _beforeState, SelectedItem!.Clone()));
+                Scene.Apply(new ModifyItemAction(SelectedItem!, _beforeState, SelectedItem!.CloneForSnapshot()));
             }
             else if (_moving && Selection.Count > 0 && _beforeStates.Count == Selection.Count)
             {
@@ -1304,20 +1336,20 @@ public sealed class InteractiveCanvas : SKElement
             float anchorX = anchorRight ? b.Right : b.Left;
             float anchorY = anchorBottom ? b.Bottom : b.Top;
 
-            // Geçici ölç → gerçek metin boyutunu al
-            t.Position = SKPoint.Empty;
-            t.Measure();
-            float realW = t.Bounds.Width;
-            float realH = t.Bounds.Height;
-
+            // Metin boyutunu tek kez ölç; Position yalnızca Bounds'u kaydırır.
+            var textSize = t.Measure();
             float padH = t.Ribbon ? t.RibbonPadding : 0;
             float padV = t.Ribbon ? t.RibbonPaddingV : 0;
+            float realW = textSize.Width + padH * 2f;
+            float realH = textSize.Height + padV * 2f;
 
             float posX = anchorRight ? anchorX - realW + padH : anchorX + padH;
             float posY = anchorBottom ? anchorY - realH + padV : anchorY + padV;
 
             t.Position = new SKPoint(posX, posY);
-            t.Measure();
+            t.Bounds = new SKRect(
+                posX - padH, posY - padV,
+                posX + textSize.Width + padH, posY + textSize.Height + padV);
             return;
         }
 
@@ -1368,7 +1400,7 @@ public sealed class InteractiveCanvas : SKElement
         if (_beforeStates.Count != Selection.Count || Selection.Count == 0) return;
         var actions = new List<IUndoableAction>();
         for (int i = 0; i < Selection.Count; i++)
-            actions.Add(new ModifyItemAction(Selection[i], _beforeStates[i], Selection[i].Clone()));
+            actions.Add(new ModifyItemAction(Selection[i], _beforeStates[i], Selection[i].CloneForSnapshot()));
         Scene.Apply(actions.Count == 1 ? actions[0] : new CompositeAction(actions));
         _beforeStates = new();
     }
@@ -1509,11 +1541,11 @@ public sealed class InteractiveCanvas : SKElement
     public void NudgeSelection(float dx, float dy)
     {
         if (Selection.Count == 0) return;
-        var befores = Selection.Select(s => s.Clone()).ToList();
+        var befores = Selection.Select(s => s.CloneForSnapshot()).ToList();
         foreach (var s in Selection) s.Move(dx, dy);
         var actions = new List<IUndoableAction>();
         for (int i = 0; i < Selection.Count; i++)
-            actions.Add(new ModifyItemAction(Selection[i], befores[i], Selection[i].Clone()));
+            actions.Add(new ModifyItemAction(Selection[i], befores[i], Selection[i].CloneForSnapshot()));
         Scene.Apply(actions.Count == 1 ? actions[0] : new CompositeAction(actions));
         ItemMoved?.Invoke();
         InvalidateVisual();
@@ -1543,7 +1575,7 @@ public sealed class InteractiveCanvas : SKElement
     {
         if (!_sceneCropping) return false;
         var cr = _sceneCropRect;
-        bool applied = cr.Width >= 4 && cr.Height >= 4;
+        bool applied = cr.Width >= MinSceneCropSize && cr.Height >= MinSceneCropSize;
         if (applied && persist)
             Scene.Apply(new SceneCropAction(Scene, cr));
         _sceneCropping = false;
@@ -1564,7 +1596,7 @@ public sealed class InteractiveCanvas : SKElement
     // h=0..7 handle index (HandlePoints sırasıyla), h=8 içten taşıma, -1 dışarı
     private int HitSceneCropHandle(SKPoint p)
     {
-        if (_sceneCropRect.Width < 4 || _sceneCropRect.Height < 4) return -1;
+        if (_sceneCropRect.Width < MinSceneCropSize || _sceneCropRect.Height < MinSceneCropSize) return -1;
         float tol = (HandleSize + 6f) / _scale;
         var pts = HandlePoints(_sceneCropRect);
         for (int i = 0; i < pts.Length; i++)
@@ -1573,29 +1605,39 @@ public sealed class InteractiveCanvas : SKElement
         return -1;
     }
 
-    private void ResizeSceneCropRect(SKPoint p)
+    internal static SKRect ResizeSceneCropRectMath(SKRect rect, int handle, SKPoint p, float sceneW, float sceneH)
     {
-        float sw = Scene.Width, sh = Scene.Height;
-        float l = _sceneCropRect.Left, t = _sceneCropRect.Top, r = _sceneCropRect.Right, b = _sceneCropRect.Bottom;
-        float minSize = 8f;
+        float sw = Math.Max(MinSceneCropSize, sceneW);
+        float sh = Math.Max(MinSceneCropSize, sceneH);
+        float l = Math.Clamp(rect.Left, 0f, sw);
+        float t = Math.Clamp(rect.Top, 0f, sh);
+        float r = Math.Clamp(rect.Right, l, sw);
+        float b = Math.Clamp(rect.Bottom, t, sh);
+        float maxL = Math.Max(0f, r - MinSceneCropSize);
+        float maxT = Math.Max(0f, b - MinSceneCropSize);
+        float minR = Math.Min(sw, l + MinSceneCropSize);
+        float minB = Math.Min(sh, t + MinSceneCropSize);
         // HandlePoints: 0=TL,1=TC,2=TR,3=CR,4=BR,5=BC,6=BL,7=CL
-        switch (_sceneCropHandle)
+        switch (handle)
         {
-            case 0: l = Math.Clamp(p.X, 0, r - minSize); t = Math.Clamp(p.Y, 0, b - minSize); break;
-            case 1: t = Math.Clamp(p.Y, 0, b - minSize); break;
-            case 2: r = Math.Clamp(p.X, l + minSize, sw); t = Math.Clamp(p.Y, 0, b - minSize); break;
-            case 3: r = Math.Clamp(p.X, l + minSize, sw); break;
-            case 4: r = Math.Clamp(p.X, l + minSize, sw); b = Math.Clamp(p.Y, t + minSize, sh); break;
-            case 5: b = Math.Clamp(p.Y, t + minSize, sh); break;
-            case 6: l = Math.Clamp(p.X, 0, r - minSize); b = Math.Clamp(p.Y, t + minSize, sh); break;
-            case 7: l = Math.Clamp(p.X, 0, r - minSize); break;
+            case 0: l = Math.Clamp(p.X, 0f, maxL); t = Math.Clamp(p.Y, 0f, maxT); break;
+            case 1: t = Math.Clamp(p.Y, 0f, maxT); break;
+            case 2: r = Math.Clamp(p.X, minR, sw); t = Math.Clamp(p.Y, 0f, maxT); break;
+            case 3: r = Math.Clamp(p.X, minR, sw); break;
+            case 4: r = Math.Clamp(p.X, minR, sw); b = Math.Clamp(p.Y, minB, sh); break;
+            case 5: b = Math.Clamp(p.Y, minB, sh); break;
+            case 6: l = Math.Clamp(p.X, 0f, maxL); b = Math.Clamp(p.Y, minB, sh); break;
+            case 7: l = Math.Clamp(p.X, 0f, maxL); break;
         }
-        _sceneCropRect = new SKRect(l, t, r, b);
+        return new SKRect(l, t, r, b);
     }
+
+    private void ResizeSceneCropRect(SKPoint p)
+        => _sceneCropRect = ResizeSceneCropRectMath(_sceneCropRect, _sceneCropHandle, p, Scene.Width, Scene.Height);
 
     private void DrawSceneCropOverlay(SKCanvas canvas, float scale)
     {
-        bool hasRect = _sceneCropRect.Width >= 4 && _sceneCropRect.Height >= 4;
+        bool hasRect = _sceneCropRect.Width >= MinSceneCropSize && _sceneCropRect.Height >= MinSceneCropSize;
         var sceneBounds = new SKRect(0, 0, Scene.Width, Scene.Height);
         using var dim = new SKPaint { Color = new SKColor(0, 0, 0, 140), Style = SKPaintStyle.Fill };
 
@@ -1663,7 +1705,7 @@ public sealed class InteractiveCanvas : SKElement
     {
         if (_cropTarget == null) return;
         var img = _cropTarget;
-        var before = img.Clone();
+        var before = img.CloneForSnapshot();
 
         // Geçerli görünen bölge (eski Bounds ∩ cropRect)
         var visible = SKRect.Intersect(img.Bounds, _cropRect);
@@ -1683,7 +1725,7 @@ public sealed class InteractiveCanvas : SKElement
             img.CropRect = newSrc;
             img.Bounds = visible;
 
-            var after = img.Clone();
+            var after = img.CloneForSnapshot();
             Scene.Apply(new ModifyItemAction(img, before, after));
         }
         _cropTarget = null;
@@ -1737,7 +1779,7 @@ public sealed class InteractiveCanvas : SKElement
     {
         if (_sceneCropping)
         {
-            if (_sceneCropRect.Width >= 4 && _sceneCropRect.Height >= 4)
+            if (_sceneCropRect.Width >= MinSceneCropSize && _sceneCropRect.Height >= MinSceneCropSize)
             {
                 int h = HitSceneCropHandle(p);
                 SetCursor(h switch
@@ -1849,6 +1891,7 @@ public sealed class InteractiveCanvas : SKElement
     // Oturmuş sahne: zemin + sürüklenenin altındaki öğeler. Üsttekiler canlı çizilir
     // (şeffaf dilim kenar halesi ve z-sırasını bozar).
     private static readonly SKSamplingOptions LayerBlit = new(SKFilterMode.Nearest);
+    private static readonly SKPaint OpaqueBlitPaint = new() { BlendMode = SKBlendMode.Src };
     private SKImage? _layer;
     private int _layerSplit = int.MinValue;
     private int _layerW, _layerH;
@@ -1886,6 +1929,11 @@ public sealed class InteractiveCanvas : SKElement
     /// </summary>
     private int DragSplitIndex()
     {
+        if (ActiveEditItem != null)
+        {
+            int idx = Scene.Items.IndexOf(ActiveEditItem);
+            if (idx >= 0) return idx;
+        }
         if (!_interacting || _draftItem != null || _sceneCropping || IsCropping || _marqueeActive)
             return -1;
         bool drag = _moving || _groupResize || _activeHandle >= 0;
@@ -1918,6 +1966,34 @@ public sealed class InteractiveCanvas : SKElement
         }
 
         int split = DragSplitIndex();
+
+        // Serbest mod hızlı yol: arka plan bitmap'i yoksa ve altta sabitlenecek öğe yoksa
+        // dev 20 MB katman ayırıp kopyalamaya gerek yok — tek Clear yeterli.
+        bool hasSettledItems = split < 0 ? Scene.Items.Count > 0 : split > 0;
+        if (Scene.Background == null && !hasSettledItems)
+        {
+            if (Scene.BackgroundColor.Alpha == 255)
+                target.Clear(Scene.BackgroundColor);
+            else
+            {
+                target.Clear(EditorClearColor());
+                if (Scene.BackgroundColor.Alpha > 0)
+                    target.Clear(Scene.BackgroundColor);
+            }
+
+            if (split == 0 && Scene.Items.Count > 0)
+            {
+                target.Save();
+                target.Translate(offset.X, offset.Y);
+                target.Scale(scale);
+                var liveItems = Scene.Items;
+                for (int i = 0; i < liveItems.Count; i++)
+                    SceneRenderer.RenderItem(target, Scene, liveItems[i]);
+                target.Restore();
+            }
+            return;
+        }
+
         if (!LayerKeyMatches(info, scale, offset, split))
             RebuildLayer(info, scale, offset, split);
 
@@ -1927,9 +2003,18 @@ public sealed class InteractiveCanvas : SKElement
             return;
         }
 
-        // Saydam piksel bir önceki kareyi taşımasın.
-        target.Clear(EditorClearColor());
-        target.DrawImage(_layer, 0f, 0f, LayerBlit);
+        if (TransparentBackground)
+        {
+            // Saydam piksel bir önceki kareyi taşımasın.
+            target.Clear(EditorClearColor());
+            target.DrawImage(_layer, 0f, 0f, LayerBlit);
+        }
+        else
+        {
+            // Opak katman tüm yüzeyi kaplar: Clear + SrcOver yerine tek Src kopyası.
+            target.DrawImage(_layer, 0f, 0f, LayerBlit, OpaqueBlitPaint);
+        }
+
         if (split < 0)
             return;
 
@@ -2060,7 +2145,7 @@ public sealed class InteractiveCanvas : SKElement
         {
             var actions = new List<IUndoableAction>();
             for (int i = 0; i < keep.Count; i++)
-                actions.Add(new ModifyItemAction(keep[i], keepBefore[i], keep[i].Clone()));
+                actions.Add(new ModifyItemAction(keep[i], keepBefore[i], keep[i].CloneForSnapshot()));
             Scene.Apply(actions.Count == 1 ? actions[0] : new CompositeAction(actions));
         }
 
@@ -2167,7 +2252,9 @@ public sealed class InteractiveCanvas : SKElement
             return;
 
         var color = info.ColorType == SKColorType.Unknown ? SKColorType.Bgra8888 : info.ColorType;
-        var alpha = info.AlphaType == SKAlphaType.Unknown ? SKAlphaType.Premul : info.AlphaType;
+        var alpha = TransparentBackground
+            ? (info.AlphaType == SKAlphaType.Unknown ? SKAlphaType.Premul : info.AlphaType)
+            : SKAlphaType.Opaque;
         var layerInfo = new SKImageInfo(info.Width, info.Height, color, alpha);
         try
         {

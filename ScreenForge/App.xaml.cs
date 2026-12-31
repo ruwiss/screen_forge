@@ -251,13 +251,15 @@ public partial class App : Application
         try
         {
             var bounds = Capture.ScreenCapture.VirtualScreenBounds;
-            // Overlay görüntünün sahibi olur; kapanınca dispose eder.
-            var full = Capture.ScreenCapture.CaptureVirtualScreen(Settings.ShowCursor);
+            // Serbest mod doğrudan açıldığında tam masaüstü BitBlt + BitmapSource kopyasına gerek yok.
+            var full = mode == ScreenForge.Windows.CaptureMode.Free
+                ? null
+                : Capture.ScreenCapture.CaptureVirtualScreen(Settings.ShowCursor);
             var overlay = new ScreenForge.Windows.CaptureOverlayWindow(full, bounds, Settings, mode);
             // Serbest sahne oturum boyunca bellekte kalır (Esc sonrası korunur).
             overlay.FreeSceneProvider = () => _freeScene;
             overlay.FreeSceneSink = s => _freeScene = s;
-            overlay.Closed += (_, _) => { full.Dispose(); _captureInProgress = false; };
+            overlay.Closed += (_, _) => { full?.Dispose(); _captureInProgress = false; };
             overlay.Show();
             overlay.Activate();
         }
@@ -313,20 +315,30 @@ public partial class App : Application
     private Windows.SettingsWindow? _settingsWindow;
     private Windows.AboutWindow? _aboutWindow;
     private Windows.QuickTranslateWindow? _quickTranslate;
+    private bool _quickTranslateInProgress;
 
     private async void OnQuickTranslate()
     {
-        string? selected = null;
+        if (_quickTranslateInProgress) return;
+        _quickTranslateInProgress = true;
         try
         {
-            selected = await Translate.ForegroundSelectionReader.TryCaptureAsync();
-        }
-        catch
-        {
-            selected = null;
-        }
+            string? selected = null;
+            try
+            {
+                selected = await Translate.ForegroundSelectionReader.TryCaptureAsync();
+            }
+            catch
+            {
+                selected = null;
+            }
 
-        ShowQuickTranslate(selected);
+            ShowQuickTranslate(selected);
+        }
+        finally
+        {
+            _quickTranslateInProgress = false;
+        }
     }
 
     /// <summary>Üst çubuktaki hızlı çeviriyi açar ve verilen metni kutuya yazar.</summary>
@@ -406,6 +418,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        Translate.GoogleTranslateVisualClient.DisposeSharedOnExit();
         _subtitle?.Dispose();
         _presenter?.Dispose();
         _hotkeys?.Dispose();

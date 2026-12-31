@@ -15,6 +15,7 @@ internal static class ForegroundSelectionReader
     internal const int MaxChars = 8000;
 
     private const uint KeyeventfKeyUp = 0x0002;
+    private const uint CfUnicodeText = 13;
     private const byte VkShift = 0x10;
     private const byte VkControl = 0x11;
     private const byte VkMenu = 0x12;
@@ -24,6 +25,24 @@ internal static class ForegroundSelectionReader
 
     [DllImport("user32.dll")]
     private static extern uint GetClipboardSequenceNumber();
+
+    [DllImport("user32.dll")]
+    private static extern bool IsClipboardFormatAvailable(uint format);
+
+    [DllImport("user32.dll")]
+    private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+    [DllImport("user32.dll")]
+    private static extern bool CloseClipboard();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetClipboardData(uint uFormat);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GlobalLock(IntPtr hMem);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GlobalUnlock(IntPtr hMem);
 
     [DllImport("user32.dll")]
     private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
@@ -128,16 +147,62 @@ internal static class ForegroundSelectionReader
             return null;
         }
 
-        try
-        {
-            if (!Clipboard.ContainsText())
-                return null;
-            return Normalize(Clipboard.GetText());
-        }
-        catch
-        {
+        return await TryReadClipboardUnicodeAsync(ct).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// Win32 CF_UNICODETEXT okuması. Gecikmeli veri (delayed rendering) üreten bir pano
+    /// sahibinin WPF arayüzünü kilitlememesi için zaman aşımı sınırlı ayrı STA iş parçacığında okur.
+    /// </summary>
+    private static async Task<string?> TryReadClipboardUnicodeAsync(CancellationToken ct)
+    {
+        if (!IsClipboardFormatAvailable(CfUnicodeText))
             return null;
+
+        return await Editor.SafeClipboard.RunWithTimeoutAsync(
+            ReadUnicodeWithRetry,
+            TimeSpan.FromMilliseconds(600),
+            ct).ConfigureAwait(true);
+    }
+
+    private static string? ReadUnicodeWithRetry()
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (OpenClipboard(IntPtr.Zero))
+            {
+                try
+                {
+                    IntPtr hMem = GetClipboardData(CfUnicodeText);
+                    if (hMem == IntPtr.Zero)
+                        return null;
+                    IntPtr ptr = GlobalLock(hMem);
+                    if (ptr == IntPtr.Zero)
+                        return null;
+                    try
+                    {
+                        return Normalize(Marshal.PtrToStringUni(ptr));
+                    }
+                    finally
+                    {
+                        GlobalUnlock(hMem);
+                    }
+                }
+                catch
+                {
+                    return null;
+                }
+                finally
+                {
+                    CloseClipboard();
+                }
+            }
+
+            if (attempt < 2)
+                Thread.Sleep(15);
         }
+
+        return null;
     }
 
     private static bool IsOwnForeground()

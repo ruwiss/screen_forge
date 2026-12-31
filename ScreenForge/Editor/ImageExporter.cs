@@ -185,19 +185,23 @@ public static class ImageExporter
         }
 
         /// <summary>OpenClipboard / SetClipboardData. Yalnızca STA veya UI iş parçacığı.</summary>
-        public void Publish()
+        public void Publish(nint ownerHwnd = 0)
         {
             if (_published) return;
-            if (!OpenClipboard(nint.Zero))
+            if (!OpenClipboard(ownerHwnd))
                 throw new InvalidOperationException("Pano açılamadı.");
+            int written = 0;
             try
             {
-                EmptyClipboard();
-                Give(CF_DIBV5, ref _dib);
+                if (!EmptyClipboard())
+                    throw new InvalidOperationException("Pano temizlenemedi.");
+                if (Give(CF_DIBV5, ref _dib)) written++;
                 uint pngFmt = RegisterClipboardFormatW("PNG");
-                if (pngFmt != 0) Give(pngFmt, ref _png);
+                if (pngFmt != 0 && Give(pngFmt, ref _png)) written++;
                 uint mimeFmt = RegisterClipboardFormatW("image/png");
-                if (mimeFmt != 0) Give(mimeFmt, ref _imagePng);
+                if (mimeFmt != 0 && Give(mimeFmt, ref _imagePng)) written++;
+                if (written == 0)
+                    throw new InvalidOperationException("Görüntü panoya yazılamadı.");
                 _published = true;
             }
             finally
@@ -214,53 +218,127 @@ public static class ImageExporter
             _dib = _png = _imagePng = 0;
         }
 
-        private static void Give(uint format, ref nint handle)
+        private static bool Give(uint format, ref nint handle)
         {
-            if (handle == nint.Zero || format == 0) return;
+            if (handle == nint.Zero || format == 0) return false;
             if (SetClipboardData(format, handle) == nint.Zero)
-                return;
+                return false;
             handle = nint.Zero;
+            return true;
         }
     }
 
     /// <summary>
-    /// Panodan görüntü okur; PNG (alfa) tercih edilir. WPF GetImage DIB'i beyaza düzler.
+    /// Panodan ham PNG baytlarını kopyalar ve pano kilidini hemen bırakır (decode pano açıkken yapılmaz).
     /// </summary>
-    public static SKBitmap? TryGetClipboardBitmap()
+    private static byte[]? TryReadClipboardPngBytes()
     {
-        if (!OpenClipboard(nint.Zero))
-            return null;
-        try
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            foreach (string name in new[] { "PNG", "image/png" })
+            if (OpenClipboard(nint.Zero))
             {
-                uint fmt = RegisterClipboardFormatW(name);
-                if (fmt == 0) continue;
-                var hMem = GetClipboardData(fmt);
-                if (hMem == nint.Zero) continue;
-                nuint size = GlobalSize(hMem);
-                if (size == 0 || size > 64 * 1024 * 1024) continue;
-                var ptr = GlobalLock(hMem);
-                if (ptr == nint.Zero) continue;
                 try
                 {
-                    var bytes = new byte[(int)size];
-                    Marshal.Copy(ptr, bytes, 0, bytes.Length);
-                    var decoded = SKBitmap.Decode(bytes);
-                    if (decoded != null)
-                        return decoded;
+                    foreach (string name in new[] { "PNG", "image/png" })
+                    {
+                        uint fmt = RegisterClipboardFormatW(name);
+                        if (fmt == 0) continue;
+                        var hMem = GetClipboardData(fmt);
+                        if (hMem == nint.Zero) continue;
+                        nuint size = GlobalSize(hMem);
+                        if (size == 0 || size > 64 * 1024 * 1024) continue;
+                        var ptr = GlobalLock(hMem);
+                        if (ptr == nint.Zero) continue;
+                        try
+                        {
+                            var bytes = new byte[(int)size];
+                            Marshal.Copy(ptr, bytes, 0, bytes.Length);
+                            return bytes;
+                        }
+                        finally
+                        {
+                            GlobalUnlock(hMem);
+                        }
+                    }
+                    return null;
                 }
                 finally
                 {
-                    GlobalUnlock(hMem);
+                    CloseClipboard();
                 }
             }
+            if (attempt < 2)
+                Thread.Sleep(15);
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Panodan görüntü okur; PNG (alfa) tercih edilir. Pano kilidi bırakıldıktan sonra çözülür.
+    /// </summary>
+    public static SKBitmap? TryGetClipboardBitmap()
+    {
+        var bytes = TryReadClipboardPngBytes();
+        if (bytes == null)
             return null;
-        }
-        finally
+        var decoded = SKBitmap.Decode(bytes);
+        return decoded != null ? EnsurePremulBgra(decoded) : null;
+    }
+
+    /// <summary>
+    /// Panodan görüntüyü (PNG veya DIB/WPF BitmapSource) zaman aşımı sınırlı ayrı STA
+    /// iş parçacığında okur ve çözer; UI iş parçacığını asla dondurmaz.
+    /// </summary>
+    public static Task<SKBitmap?> TryGetClipboardBitmapAsync(TimeSpan timeout, CancellationToken ct = default)
+    {
+        return SafeClipboard.RunWithTimeoutAsync(() =>
         {
-            CloseClipboard();
+            var png = TryGetClipboardBitmap();
+            if (png != null)
+                return png;
+
+            if (!System.Windows.Clipboard.ContainsImage())
+                return null;
+            var src = System.Windows.Clipboard.GetImage();
+            return src != null ? BitmapSourceToPremulSk(src) : null;
+        }, timeout, ct);
+    }
+
+    internal static SKBitmap? BitmapSourceToPremulSk(BitmapSource src)
+    {
+        try
+        {
+            var conv = new FormatConvertedBitmap(src, System.Windows.Media.PixelFormats.Pbgra32, null, 0);
+            int w = conv.PixelWidth, h = conv.PixelHeight, stride = w * 4;
+            if (w <= 0 || h <= 0) return null;
+            var buf = new byte[stride * h];
+            conv.CopyPixels(buf, stride, 0);
+            var sk = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul));
+            Marshal.Copy(buf, 0, sk.GetPixels(), buf.Length);
+            return sk;
         }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// Panodan çözülen Unpremul/farklı formatlı bitmap'i tuvalin yerel BGRA8888 Premul biçimine
+    /// tek seferde çevirir; her çizim karesinde CPU alpha dönüşümünü önler.
+    /// </summary>
+    internal static SKBitmap EnsurePremulBgra(SKBitmap source)
+    {
+        if (source.ColorType == SKColorType.Bgra8888
+            && (source.AlphaType == SKAlphaType.Premul || source.AlphaType == SKAlphaType.Opaque))
+            return source;
+
+        var info = new SKImageInfo(source.Width, source.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
+        var converted = new SKBitmap(info);
+        using (var canvas = new SKCanvas(converted))
+        {
+            canvas.Clear(SKColors.Transparent);
+            canvas.DrawBitmap(source, 0, 0);
+        }
+        source.Dispose();
+        return converted;
     }
 
     internal static int DibV5ByteCount(int width, int height)

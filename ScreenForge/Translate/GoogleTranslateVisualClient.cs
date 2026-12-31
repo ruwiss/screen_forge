@@ -11,16 +11,124 @@ namespace ScreenForge.Translate;
 /// <summary>
 /// Google Translate web Images — sitenin ürettiği çevrilmiş PNG.
 /// WebView2 gerçek tarayıcı motoru (Botguard dahil) kullanır.
-/// Hız: ısınma + sayfa yeniden kullanımı + blob-öncelikli alma + kısa poll.
+/// Yalnızca kullanıcı görsel çeviri istediğinde tembel (on-demand) başlatılır;
+/// oturum içinde yeniden kullanılır ve boşta kalınca kendini kapatır.
 /// </summary>
 public sealed class GoogleTranslateVisualClient : IAsyncDisposable
 {
+    private static readonly TimeSpan InitTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan NavigateTimeout = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan ScriptTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan TranslateTimeout = TimeSpan.FromSeconds(25);
+    private static readonly TimeSpan IdleDisposeDelay = TimeSpan.FromMinutes(5);
+
+    private static readonly object SharedLock = new();
+    private static GoogleTranslateVisualClient? _shared;
+
     private Window? _host;
     private WebView2? _web;
     private string? _warmedSl;
     private string? _warmedTl;
     private bool _pageReady;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly object _stateLock = new();
+    private CancellationTokenSource _lifetimeCts = new();
+    private CancellationTokenSource? _idleCts;
+    private bool _disposed;
+
+    /// <summary>Uygulama genelinde paylaşılan tembel görsel çeviri istemcisi.</summary>
+    public static GoogleTranslateVisualClient Shared
+    {
+        get
+        {
+            lock (SharedLock)
+            {
+                if (_shared == null || _shared._disposed)
+                    _shared = new GoogleTranslateVisualClient();
+                return _shared;
+            }
+        }
+    }
+
+    /// <summary>Uygulama kapanırken paylaşılan WebView2 oturumunu temizler.</summary>
+    public static void DisposeSharedOnExit()
+    {
+        GoogleTranslateVisualClient? instance;
+        lock (SharedLock)
+        {
+            instance = _shared;
+            _shared = null;
+        }
+        instance?.DisposeImmediateOnUi();
+    }
+
+    internal static string GetUserDataFolder()
+        => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "ScreenForge",
+            "WebView2Cache");
+
+    private CancellationTokenSource CreateLinkedCts(CancellationToken callerCt, TimeSpan? timeout = null)
+    {
+        CancellationToken lifeToken;
+        lock (_stateLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            lifeToken = _lifetimeCts.Token;
+        }
+
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(callerCt, lifeToken);
+        if (timeout.HasValue)
+            linked.CancelAfter(timeout.Value);
+        return linked;
+    }
+
+    private void CancelIdleTimer()
+    {
+        lock (_stateLock)
+        {
+            _idleCts?.Cancel();
+            _idleCts?.Dispose();
+            _idleCts = null;
+        }
+    }
+
+    private void ScheduleIdleCleanup()
+    {
+        CancellationTokenSource idle;
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            _idleCts?.Cancel();
+            _idleCts?.Dispose();
+            idle = new CancellationTokenSource();
+            _idleCts = idle;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(IdleDisposeDelay, idle.Token).ConfigureAwait(false);
+                if (idle.IsCancellationRequested || _disposed) return;
+                if (!await _gate.WaitAsync(0, idle.Token).ConfigureAwait(false))
+                    return;
+                try
+                {
+                    if (!idle.IsCancellationRequested && !_disposed)
+                        await TearDownWebViewOnUiAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    _gate.Release();
+                }
+            }
+            catch
+            {
+                // İptal veya kapanış.
+            }
+        });
+    }
 
     private Task RunOnUiAsync(Func<Task> work)
     {
@@ -39,18 +147,23 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
         return tcs.Task;
     }
 
-    /// <summary>WebView2 + Images sayfasını önceden ısıtır (ilk Çevir’i hızlandırır).</summary>
+    /// <summary>WebView2 + Images sayfasını önceden ısıtır (isteğe bağlı).</summary>
     public async Task WarmupAsync(string targetLang = "tr", string? sourceLang = null, CancellationToken ct = default)
     {
-        await _gate.WaitAsync(ct).ConfigureAwait(true);
+        using var linked = CreateLinkedCts(ct, InitTimeout + NavigateTimeout);
+        var token = linked.Token;
+        CancelIdleTimer();
+
+        await _gate.WaitAsync(token).ConfigureAwait(true);
         try
         {
-            await EnsureReadyAsync(NormalizeSl(sourceLang), NormalizeTl(targetLang), preNavigate: true, ct)
+            await EnsureReadyAsync(NormalizeSl(sourceLang), NormalizeTl(targetLang), preNavigate: true, token)
                 .ConfigureAwait(true);
         }
         finally
         {
             _gate.Release();
+            ScheduleIdleCleanup();
         }
     }
 
@@ -66,6 +179,7 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
         {
             if (_web?.CoreWebView2 == null)
             {
+                TearDownWebViewImmediate();
                 _host = new Window
                 {
                     Title = "ScreenForge Translate Engine",
@@ -81,7 +195,26 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
                 _web = new WebView2 { ZoomFactor = 1.0 };
                 _host.Content = _web;
                 _host.Show();
-                await _web.EnsureCoreWebView2Async().ConfigureAwait(true);
+
+                try
+                {
+                    string userDataFolder = GetUserDataFolder();
+                    Directory.CreateDirectory(userDataFolder);
+                    var options = new CoreWebView2EnvironmentOptions(
+                        "--disable-background-networking --disable-component-update --disable-sync --no-first-run");
+                    var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options)
+                        .WaitAsync(InitTimeout, ct)
+                        .ConfigureAwait(true);
+                    await _web.EnsureCoreWebView2Async(env)
+                        .WaitAsync(InitTimeout, ct)
+                        .ConfigureAwait(true);
+                }
+                catch
+                {
+                    TearDownWebViewImmediate();
+                    throw;
+                }
+
                 _web.ZoomFactor = 1.0;
                 _web.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
                 _web.CoreWebView2.Settings.IsStatusBarEnabled = false;
@@ -98,7 +231,7 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
                 _warmedTl = tl;
                 _pageReady = true;
             }
-        }).WaitAsync(ct).ConfigureAwait(true);
+        }).ConfigureAwait(true);
     }
 
     private static string BuildPageUrl(string sl, string tl)
@@ -113,10 +246,14 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
         string sl = NormalizeSl(sourceLang);
         string tl = NormalizeTl(targetLang);
 
-        await _gate.WaitAsync(ct).ConfigureAwait(true);
+        using var linked = CreateLinkedCts(ct, TranslateTimeout);
+        var token = linked.Token;
+        CancelIdleTimer();
+
+        await _gate.WaitAsync(token).ConfigureAwait(true);
         try
         {
-            await EnsureReadyAsync(sl, tl, preNavigate: true, ct).ConfigureAwait(true);
+            await EnsureReadyAsync(sl, tl, preNavigate: true, token).ConfigureAwait(true);
 
             // Beklenen boyut (UI dışında, hızlı)
             int expectW = 0, expectH = 0;
@@ -146,6 +283,7 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
 
             await RunOnUiAsync(async () =>
             {
+                token.ThrowIfCancellationRequested();
                 var core = _web?.CoreWebView2
                     ?? throw new InvalidOperationException("WebView2 hazır değil.");
 
@@ -180,17 +318,17 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
                 {
                     // Hızlı yol: ısınmış Images sayfasını temizle + enjekte.
                     // Başarısızsa tek seferlik taze navigate.
-                    bool injected = await TryClearAndInjectAsync(core, b64, ct).ConfigureAwait(true);
+                    bool injected = await TryClearAndInjectAsync(core, b64, token).ConfigureAwait(true);
                     if (!injected)
                     {
                         string navUrl = BuildPageUrl(sl, tl) + "&_sf=" + Guid.NewGuid().ToString("N")[..8];
-                        await NavigateAsync(core, navUrl, ct).ConfigureAwait(true);
-                        await WaitForFileInputAsync(core, ct, maxMs: 5000).ConfigureAwait(true);
+                        await NavigateAsync(core, navUrl, token).ConfigureAwait(true);
+                        await WaitForFileInputAsync(core, token, maxMs: 5000).ConfigureAwait(true);
                         _warmedSl = sl;
                         _warmedTl = tl;
                         _pageReady = true;
 
-                        string injectResult = await core.ExecuteScriptAsync(BuildInjectScript(b64)).ConfigureAwait(true);
+                        string injectResult = await ExecScriptAsync(core, BuildInjectScript(b64), token).ConfigureAwait(true);
                         string injectStatus = UnwrapJsString(injectResult);
                         if (injectStatus.StartsWith("err:", StringComparison.Ordinal) || injectStatus == "no-input")
                             throw new InvalidOperationException("Google Translate dosya alanı bulunamadı: " + injectStatus);
@@ -202,9 +340,9 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
                     int lastBlobCount = 0;
                     int stableTicks = 0;
                     int lastMaxA = 0;
-                    for (int i = 0; i < 100 && !ct.IsCancellationRequested; i++)
+                    for (int i = 0; i < 100 && !token.IsCancellationRequested; i++)
                     {
-                        var state = await PollReadyStateAsync(core).ConfigureAwait(true);
+                        var state = await PollReadyStateAsync(core, token).ConfigureAwait(true);
                         if (state != null)
                         {
                             hasDownloadBtn = state.Value.hasDl;
@@ -217,19 +355,16 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
                                 stableTicks = 0;
                             }
 
-                            // hasDl + blob: 1 tick stabil yeter (eski: 2 tick + i>=5 + 300ms ≈ yavaş)
                             if (state.Value.hasDl && state.Value.blobs >= 1 && stableTicks >= 1 && i >= 2)
                             {
                                 ready = true;
                                 break;
                             }
-                            // 2 blob stabil
                             if (state.Value.blobs >= 2 && stableTicks >= 2 && i >= 3)
                             {
                                 ready = true;
                                 break;
                             }
-                            // son çare
                             if (state.Value.blobs >= 1 && i >= 20 && stableTicks >= 3)
                             {
                                 ready = true;
@@ -237,21 +372,21 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
                             }
                         }
 
-                        await Task.Delay(120, ct).ConfigureAwait(true);
+                        await Task.Delay(120, token).ConfigureAwait(true);
                     }
 
+                    token.ThrowIfCancellationRequested();
                     if (!ready)
                         throw new TimeoutException("Google Translate görseli hazır olmadı (zaman aşımı).");
 
-                    // Kısa oturma — 900ms yerine 200ms (native testte kalite yeterli)
-                    await Task.Delay(200, ct).ConfigureAwait(true);
+                    await Task.Delay(200, token).ConfigureAwait(true);
 
                     // Blob önce (hızlı). İndirme paralel; blob yeterliyse indirmeyi bekleme.
-                    var blobTask = TryFetchBestBlobAsync(core, expectW, expectH, ct);
+                    var blobTask = TryFetchBestBlobAsync(core, expectW, expectH, token);
 
                     if (hasDownloadBtn)
                     {
-                        _ = core.ExecuteScriptAsync(
+                        _ = ExecScriptAsync(core,
                             """
                             (() => {
                               const btns = [...document.querySelectorAll('button[aria-label], a[aria-label], [role=button], button, a')];
@@ -265,7 +400,7 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
                               if (b) { b.click(); return 'clicked'; }
                               return 'missing';
                             })()
-                            """);
+                            """, token);
                     }
 
                     byte[]? blobBytes = await blobTask.ConfigureAwait(true);
@@ -277,25 +412,34 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
                     }
                     else
                     {
-                        // Blob zayıfsa indirmeyi kısa süre bekle
                         if (hasDownloadBtn)
                         {
-                            var raced = await Task.WhenAny(downloadTcs.Task, Task.Delay(5000, ct)).ConfigureAwait(true);
+                            var raced = await Task.WhenAny(downloadTcs.Task, Task.Delay(5000, token)).ConfigureAwait(true);
                             if (raced == downloadTcs.Task && downloadTcs.Task.IsCompletedSuccessfully)
                                 downloadBytes = downloadTcs.Task.Result;
                         }
                         resultBytes = PickBestTranslationImage(downloadBytes, blobBytes, expectW, expectH);
                     }
 
-                    // Sonraki çeviri için sayfa “kullanılmış” ama reuse edilebilir
                     _pageReady = true;
+                }
+                catch (TimeoutException)
+                {
+                    // Kilitlenmiş/takılmış sayfa sonraki çağrıyı bozmasın diye WebView2'yi sıfırla.
+                    TearDownWebViewImmediate();
+                    throw;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    TearDownWebViewImmediate();
+                    throw new TimeoutException("Google Translate görsel çevirisi zaman aşımına uğradı.");
                 }
                 finally
                 {
                     core.DownloadStarting -= OnDownload;
                     try { if (File.Exists(tempOut)) File.Delete(tempOut); } catch { }
                 }
-            }).WaitAsync(ct).ConfigureAwait(true);
+            }).ConfigureAwait(true);
 
             if (resultBytes == null || resultBytes.Length < 32)
                 throw new InvalidOperationException("Boş çeviri görüntüsü.");
@@ -304,12 +448,16 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
         finally
         {
             _gate.Release();
+            ScheduleIdleCleanup();
         }
     }
 
-    private static async Task<(int blobs, bool hasDl, int maxA)?> PollReadyStateAsync(CoreWebView2 core)
+    private static Task<string> ExecScriptAsync(CoreWebView2 core, string script, CancellationToken ct)
+        => core.ExecuteScriptAsync(script).WaitAsync(ScriptTimeout, ct);
+
+    private static async Task<(int blobs, bool hasDl, int maxA)?> PollReadyStateAsync(CoreWebView2 core, CancellationToken ct)
     {
-        string stateEnc = await core.ExecuteScriptAsync(
+        string stateEnc = await ExecScriptAsync(core,
             """
             (() => {
               const blobs = [...document.images].filter(im =>
@@ -323,7 +471,7 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
                 (l.includes('download') && (l.includes('translat') || l.includes('çevir'))));
               return JSON.stringify({ blobs: blobs.length, hasDl, maxA });
             })()
-            """).ConfigureAwait(true);
+            """, ct).ConfigureAwait(true);
 
         try
         {
@@ -344,8 +492,7 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
     /// <summary>Önceki görseli temizle + yeni PNG enjekte et. true = inject OK.</summary>
     private static async Task<bool> TryClearAndInjectAsync(CoreWebView2 core, string b64, CancellationToken ct)
     {
-        // Agresif temizle: clear düğmesi + file input reset + blob img temizliği
-        await core.ExecuteScriptAsync(
+        await ExecScriptAsync(core,
             """
             (() => {
               const clr = [...document.querySelectorAll('button[aria-label], button')]
@@ -364,20 +511,18 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
               }
               return 'ok';
             })()
-            """).ConfigureAwait(true);
+            """, ct).ConfigureAwait(true);
 
         await Task.Delay(120, ct).ConfigureAwait(true);
 
-        // File input var mı?
         bool hasInput = await WaitForFileInputAsync(core, ct, maxMs: 1500).ConfigureAwait(true);
         if (!hasInput) return false;
 
-        string injectResult = await core.ExecuteScriptAsync(BuildInjectScript(b64)).ConfigureAwait(true);
+        string injectResult = await ExecScriptAsync(core, BuildInjectScript(b64), ct).ConfigureAwait(true);
         string injectStatus = UnwrapJsString(injectResult);
         if (injectStatus.StartsWith("err:", StringComparison.Ordinal) || injectStatus == "no-input")
             return false;
 
-        // Enjekte sonrası kısa süre içinde blob artışı yoksa fail (eski görüntü takılı)
         await Task.Delay(200, ct).ConfigureAwait(true);
         return true;
     }
@@ -387,7 +532,7 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
         int steps = Math.Max(1, maxMs / 100);
         for (int i = 0; i < steps && !ct.IsCancellationRequested; i++)
         {
-            string r = UnwrapJsString(await core.ExecuteScriptAsync(
+            string r = UnwrapJsString(await ExecScriptAsync(core,
                 """
                 (() => {
                   const tabs = [...document.querySelectorAll('button, [role=tab], a')];
@@ -403,7 +548,7 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
                   }
                   return input ? 'yes' : 'no';
                 })()
-                """).ConfigureAwait(true));
+                """, ct).ConfigureAwait(true));
             if (r == "yes") return true;
             await Task.Delay(100, ct).ConfigureAwait(true);
         }
@@ -513,7 +658,7 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
             })()
             """;
 
-        string dataUrlEnc = await core.ExecuteScriptAsync(script).ConfigureAwait(true);
+        string dataUrlEnc = await ExecScriptAsync(core, script, ct).ConfigureAwait(true);
         ct.ThrowIfCancellationRequested();
         string? payload = UnwrapJsString(dataUrlEnc);
         if (string.IsNullOrWhiteSpace(payload) || payload is "null" or "undefined")
@@ -539,9 +684,16 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
             else tcs.TrySetException(new InvalidOperationException("Sayfa yüklenemedi."));
         }
         core.NavigationCompleted += Handler;
-        core.Navigate(url);
-        using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
-        await tcs.Task.ConfigureAwait(true);
+        try
+        {
+            core.Navigate(url);
+            using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+            await tcs.Task.WaitAsync(NavigateTimeout, ct).ConfigureAwait(true);
+        }
+        finally
+        {
+            core.NavigationCompleted -= Handler;
+        }
     }
 
     private static string UnwrapJsString(string executeScriptResult)
@@ -585,21 +737,80 @@ public sealed class GoogleTranslateVisualClient : IAsyncDisposable
             """;
     }
 
+    private void TearDownWebViewImmediate()
+    {
+        var web = _web;
+        var host = _host;
+        _web = null;
+        _host = null;
+        _pageReady = false;
+        _warmedSl = null;
+        _warmedTl = null;
+        try { web?.Dispose(); } catch { }
+        try { host?.Close(); } catch { }
+    }
+
+    private async Task TearDownWebViewOnUiAsync()
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null || dispatcher.HasShutdownStarted)
+            return;
+
+        if (dispatcher.CheckAccess())
+        {
+            TearDownWebViewImmediate();
+            return;
+        }
+
+        await RunOnUiAsync(() =>
+        {
+            TearDownWebViewImmediate();
+            return Task.CompletedTask;
+        }).ConfigureAwait(false);
+    }
+
+    private void DisposeImmediateOnUi()
+    {
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _idleCts?.Cancel();
+            _idleCts?.Dispose();
+            _idleCts = null;
+            _lifetimeCts.Cancel();
+        }
+        TearDownWebViewImmediate();
+    }
+
     public async ValueTask DisposeAsync()
     {
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _idleCts?.Cancel();
+            _idleCts?.Dispose();
+            _idleCts = null;
+            _lifetimeCts.Cancel();
+        }
+
+        bool acquired = false;
         try
         {
-            await RunOnUiAsync(() =>
-            {
-                try { _web?.Dispose(); } catch { }
-                try { _host?.Close(); } catch { }
-                _web = null;
-                _host = null;
-                _pageReady = false;
-                return Task.CompletedTask;
-            }).ConfigureAwait(false);
+            acquired = await _gate.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        }
+        catch { }
+
+        try
+        {
+            await TearDownWebViewOnUiAsync().ConfigureAwait(false);
         }
         catch { /* app kapanıyor olabilir */ }
-        _gate.Dispose();
+        finally
+        {
+            if (acquired)
+                _gate.Release();
+        }
     }
 }

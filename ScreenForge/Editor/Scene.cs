@@ -27,6 +27,15 @@ public sealed class Scene
         }
     }
 
+    /// <summary>Arka plan bitmap ve önbelleklenmiş görüntüsünü serbest bırakır.</summary>
+    public void DisposeBackground()
+    {
+        _backgroundImage?.Dispose();
+        _backgroundImage = null;
+        _background?.Dispose();
+        _background = null;
+    }
+
     /// <summary>
     /// Arka plan için önbelleklenmiş SKImage — her paint'te FromBitmap yapmayı önler
     /// (sürükleme sırasında donma/crash). Scene başına; statik değil.
@@ -271,7 +280,7 @@ public sealed class SceneCropAction : IUndoableAction
     {
         _cropRect = cropRect;
         _oldSize = scene.CanvasSize;
-        _clonesBefore = scene.Items.Select(i => i.Clone()).ToList();
+        _clonesBefore = scene.Items.Select(i => i.CloneForSnapshot()).ToList();
     }
 
     public void Do(Scene scene)

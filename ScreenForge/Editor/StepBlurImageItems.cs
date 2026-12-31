@@ -262,13 +262,24 @@ public sealed class BlurItem : SceneItem
 // ===================== Resim (kolaj öğesi) =====================
 public sealed class ImageItem : SceneItem
 {
+    // Mipmap'li lineer örnekleme: büyük (4K vb.) yapıştırılmış görseller küçültülerek
+    // çizilirken hem çok daha akıcı hem de keskin görünür.
+    private static readonly SKSamplingOptions FastSampling = new(SKFilterMode.Linear, SKMipmapMode.Linear);
+    private static readonly SKSamplingOptions QualitySampling = new(SKCubicResampler.Mitchell);
+
     private SKBitmap _bitmap = null!;
     private SKImage? _cachedImage;
 
     public SKBitmap Bitmap
     {
         get => _bitmap;
-        set { _bitmap = value; _cachedImage?.Dispose(); _cachedImage = null; }
+        set
+        {
+            if (ReferenceEquals(_bitmap, value)) return;
+            _bitmap = value;
+            _cachedImage?.Dispose();
+            _cachedImage = null;
+        }
     }
 
     public ImageItem()
@@ -289,11 +300,12 @@ public sealed class ImageItem : SceneItem
         var img = _cachedImage;
         using var paint = new SKPaint { IsAntialias = true, Color = SKColors.White.WithAlpha(AlphaByte) };
 
-        var hq = new SKSamplingOptions(SKCubicResampler.Mitchell);
+        // Canlı sürükleme/düzenlemede hızlı lineer; dışa aktarımda (HighQualityPass) Mitchell.
+        var sampling = SceneRenderer.HighQualityPass ? QualitySampling : FastSampling;
         if (CropRect is { } crop)
-            canvas.DrawImage(img, crop, Bounds, hq, paint);
+            canvas.DrawImage(img, crop, Bounds, sampling, paint);
         else
-            canvas.DrawImage(img, Bounds, hq, paint);
+            canvas.DrawImage(img, Bounds, sampling, paint);
 
         if (StrokeWidth > 0 && StrokeColor.Alpha > 0)
         {
@@ -308,6 +320,15 @@ public sealed class ImageItem : SceneItem
         var c = new ImageItem { CropRect = CropRect };
         if (_bitmap != null)
             c.Bitmap = _bitmap.Copy() ?? _bitmap;
+        CopyBaseTo(c);
+        return c;
+    }
+
+    public override SceneItem CloneForSnapshot()
+    {
+        // Taşıma/boyutlandırma/kırpma sırasında piksel verisi değişmez; referansı paylaşmak
+        // her tıklama ve sürüklemede onlarca MB kopyalamayı önler.
+        var c = new ImageItem { CropRect = CropRect, Bitmap = _bitmap };
         CopyBaseTo(c);
         return c;
     }

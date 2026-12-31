@@ -100,7 +100,12 @@ internal sealed class SubtitleService : IDisposable
             cfg.SetSource(x, y, w, h);
             if (!cfg.HasBox)
             {
-                var box = SubtitleMath.DefaultBox(new Rectangle(x, y, w, h), ScreenCapture.VirtualScreenBounds);
+                var sourceRect = new Rectangle(x, y, w, h);
+                var monitorWork = System.Windows.Forms.Screen.FromRectangle(sourceRect).WorkingArea;
+                var hostBounds = monitorWork.Width > 0 && monitorWork.Height > 0
+                    ? monitorWork
+                    : ScreenCapture.VirtualScreenBounds;
+                var box = SubtitleMath.DefaultBox(sourceRect, hostBounds);
                 cfg.SetBox(box.X, box.Y, box.Width, box.Height);
             }
             _settings().Save();

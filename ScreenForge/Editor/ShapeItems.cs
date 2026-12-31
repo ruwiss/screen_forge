@@ -292,8 +292,28 @@ public class FreehandItem : SceneItem
     {
         if (Points.Count > 0 && SKPoint.Distance(Points[^1], p) < 3f) return;
         Points.Add(p);
-        RecalcBounds();
+        ExpandBoundsForAddedPoint(p);
         InvalidatePathCache();
+    }
+
+    protected virtual void ExpandBoundsForAddedPoint(SKPoint p)
+    {
+        if (Points.Count == 1)
+        {
+            float r = Math.Max(StrokeWidth / 2f, 1f);
+            Bounds = new SKRect(p.X - r, p.Y - r, p.X + r, p.Y + r);
+            return;
+        }
+        if (Points.Count == 2)
+        {
+            RecalcBounds();
+            return;
+        }
+        Bounds = new SKRect(
+            Math.Min(Bounds.Left, p.X),
+            Math.Min(Bounds.Top, p.Y),
+            Math.Max(Bounds.Right, p.X),
+            Math.Max(Bounds.Bottom, p.Y));
     }
 
     protected void InvalidatePathCache() { _cachedPath?.Dispose(); _cachedPath = null; }
@@ -355,11 +375,12 @@ public class FreehandItem : SceneItem
         if (Points.Count == 1) { path.AddCircle(Points[0].X, Points[0].Y, Math.Max(StrokeWidth / 2f, 1f)); return path; }
         if (Points.Count == 2) { path.MoveTo(Points[0]); path.LineTo(Points[1]); return path; }
 
-        // Chaikin smoothing — 2 pass
-        var pts = Points.ToList();
+        // Chaikin smoothing — 2 pass (önceden boyutlandırılmış listelerle)
+        IReadOnlyList<SKPoint> pts = Points;
         for (int pass = 0; pass < 2; pass++)
         {
-            var smooth = new List<SKPoint> { pts[0] };
+            var smooth = new List<SKPoint>(pts.Count * 2);
+            smooth.Add(pts[0]);
             for (int i = 0; i < pts.Count - 1; i++)
             {
                 var a = pts[i]; var b = pts[i + 1];
@@ -431,6 +452,21 @@ public class FreehandItem : SceneItem
 // ===================== Fosforlu kalem =====================
 public sealed class HighlightItem : FreehandItem
 {
+    protected override void ExpandBoundsForAddedPoint(SKPoint p)
+    {
+        float pad = StrokeWidth * 2f;
+        if (Points.Count <= 2)
+        {
+            RecalcBounds();
+            return;
+        }
+        Bounds = new SKRect(
+            Math.Min(Bounds.Left, p.X - pad),
+            Math.Min(Bounds.Top, p.Y - pad),
+            Math.Max(Bounds.Right, p.X + pad),
+            Math.Max(Bounds.Bottom, p.Y + pad));
+    }
+
     protected override void RecalcBounds()
     {
         base.RecalcBounds();

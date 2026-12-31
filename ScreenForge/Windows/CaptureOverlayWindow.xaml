@@ -67,7 +67,7 @@
 
         <!-- Üst-orta mod çubuğu (yalnızca seçim öncesi) -->
         <Border x:Name="ModeBar" Background="#F21F2430" CornerRadius="6" Padding="3"
-                BorderBrush="#3A4254" BorderThickness="1">
+                BorderBrush="#3A4254" BorderThickness="1" CacheMode="BitmapCache">
             <Border.Effect>
                 <DropShadowEffect Color="Black" BlurRadius="12" ShadowDepth="2" Opacity="0.45" />
             </Border.Effect>
@@ -77,14 +77,14 @@
         <!-- Kayıt kutusu her zaman üstte; araç kutusu seçimin yanında, sıkışınca yanına gelir -->
         <Canvas x:Name="ActionBar" Visibility="Collapsed">
             <Border x:Name="ToolActionBox" Background="#F21F2430" CornerRadius="6" Padding="3"
-                    BorderBrush="#3A4254" BorderThickness="1">
+                    BorderBrush="#3A4254" BorderThickness="1" CacheMode="BitmapCache">
                 <Border.Effect>
                     <DropShadowEffect Color="Black" BlurRadius="12" ShadowDepth="2" Opacity="0.45" />
                 </Border.Effect>
                 <StackPanel x:Name="ToolActionStack" Orientation="Horizontal" />
             </Border>
             <Border x:Name="ExportActionBox" Background="#F21F2430" CornerRadius="6" Padding="3"
-                    BorderBrush="#3A4254" BorderThickness="1">
+                    BorderBrush="#3A4254" BorderThickness="1" CacheMode="BitmapCache">
                 <Border.Effect>
                     <DropShadowEffect Color="Black" BlurRadius="12" ShadowDepth="2" Opacity="0.45" />
                 </Border.Effect>
@@ -95,7 +95,7 @@
         <!-- Dikey araç şeridi (Faz 2) -->
         <Border x:Name="Toolbar" Visibility="Collapsed"
                 Background="#F21F2430" CornerRadius="6" Padding="0"
-                BorderBrush="#3A4254" BorderThickness="1">
+                BorderBrush="#3A4254" BorderThickness="1" CacheMode="BitmapCache">
             <Border.Effect>
                 <DropShadowEffect Color="Black" BlurRadius="12" ShadowDepth="2" Opacity="0.45" />
             </Border.Effect>
@@ -125,7 +125,7 @@
         <!-- Yatay seçenek şeridi (Faz 2, seçimin altında) -->
         <Border x:Name="OptionBar" Visibility="Collapsed"
                 Background="#F21F2430" CornerRadius="6" Padding="5,4"
-                BorderBrush="#3A4254" BorderThickness="1">
+                BorderBrush="#3A4254" BorderThickness="1" CacheMode="BitmapCache">
             <Border.Effect>
                 <DropShadowEffect Color="Black" BlurRadius="12" ShadowDepth="2" Opacity="0.45" />
             </Border.Effect>
@@ -135,7 +135,7 @@
         <!-- Serbest mod kırpma işlem şeridi -->
         <Border x:Name="CropActionBar" Visibility="Collapsed"
                 Background="#F21F2430" CornerRadius="6" Padding="5,4"
-                BorderBrush="#D6A800" BorderThickness="1">
+                BorderBrush="#D6A800" BorderThickness="1" CacheMode="BitmapCache">
             <Border.Effect>
                 <DropShadowEffect Color="Black" BlurRadius="12" ShadowDepth="2" Opacity="0.45" />
             </Border.Effect>
@@ -166,7 +166,7 @@
         <!-- Kısa geri bildirim (kopyala/yapıştır/çoğalt/çeviri) -->
         <Border x:Name="ToastBanner" Visibility="Collapsed" IsHitTestVisible="False"
                 Background="#E21F2430" CornerRadius="8" Padding="14,10"
-                BorderBrush="#3A4254" BorderThickness="1">
+                BorderBrush="#3A4254" BorderThickness="1" CacheMode="BitmapCache">
             <Border.Effect>
                 <DropShadowEffect Color="Black" BlurRadius="16" ShadowDepth="2" Opacity="0.45" />
             </Border.Effect>
