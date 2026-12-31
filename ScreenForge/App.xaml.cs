@@ -62,7 +62,7 @@ public partial class App : Application
         ScreenForge.Settings.StartupManager.SetEnabled(Settings.LaunchAtStartup);
 
         // ---- Tepsi ikonu ----
-        _tray = new TrayIconService();
+        _tray = new TrayIconService(Settings);
         _tray.CaptureRegionRequested += OnCaptureRegion;
         _tray.CaptureFullScreenRequested += OnCaptureFullScreen;
         _tray.CollageRequested += OnCollage;
@@ -73,9 +73,8 @@ public partial class App : Application
         _tray.SettingsRequested += OnSettings;
         _tray.AboutRequested += OnAbout;
         _tray.ExitRequested += OnExit;
-        _tray.GetPresenterEnabled = () => Settings.Presenter.Enabled;
+        _tray.GameModeChanged += OnGameModeChanged;
         _tray.PresenterEnabledChanged += OnPresenterEnabledChanged;
-        _tray.GetSubtitleEnabled = () => Settings.Subtitle.Enabled;
         _tray.SubtitleEnabledChanged += OnSubtitleEnabledChanged;
         _subtitle = new Subtitle.SubtitleService(() => Settings, on => _tray?.SetSubtitleChecked(on));
 
@@ -131,9 +130,13 @@ public partial class App : Application
     {
         if (_hotkeys == null) return;
         _hotkeys.UnregisterAll();
-        _hotkeys.Register(Settings.RegionHotkey, OnCaptureRegion, "Bölge yakalama");
-        _hotkeys.Register(Settings.FullScreenHotkey, OnCaptureFullScreen, "Tam ekran yakalama");
-        _hotkeys.Register(Settings.FullScreenUploadHotkey, OnCaptureFullScreenUpload, "Tam ekran anında yükleme");
+        if (_settingsWindow != null) return;
+        if (!Settings.GameModeEnabled)
+        {
+            _hotkeys.Register(Settings.RegionHotkey, OnRegionHotkey, "Bölge yakalama");
+            _hotkeys.Register(Settings.FullScreenHotkey, OnCaptureFullScreen, "Tam ekran yakalama");
+            _hotkeys.Register(Settings.FullScreenUploadHotkey, OnCaptureFullScreenUpload, "Tam ekran anında yükleme");
+        }
         _hotkeys.Register(Settings.CollageHotkey, OnCollage, "Kolaj / yerleştirme");
         _hotkeys.Register(Settings.QuickTranslateHotkey, OnQuickTranslate, "Hızlı çeviri");
         RegisterPresenterHotkeys();
@@ -144,6 +147,19 @@ public partial class App : Application
                 "Bazı kısayollar kaydedilemedi (başka uygulamada kullanılıyor olabilir):\n" +
                 string.Join("\n", _hotkeys.FailedRegistrations));
         }
+    }
+
+    private void OnGameModeChanged(bool enabled)
+    {
+        Settings.GameModeEnabled = enabled;
+        Settings.Save();
+        RegisterHotkeys();
+        if (enabled)
+            _tray?.ShowMessage("Oyun modu etkinleştirildi", "Ekran alıntısı kısayolları geçici olarak kapatıldı.");
+        else if (_hotkeys?.FailedRegistrations.Count == 0)
+            _tray?.ShowMessage("Oyun modu kapatıldı", _settingsWindow == null
+                ? "Ekran alıntısı kısayolları yeniden etkinleştirildi."
+                : "Kısayollar ayarlar penceresini kapattığınızda etkinleşecek.");
     }
 
     private void OnPresenterEnabledChanged(bool enabled)
@@ -204,22 +220,15 @@ public partial class App : Application
     // Serbest mod sahnesi — oturum boyunca bellekte hatırlanır.
     private Editor.Scene? _freeScene;
 
-    /// <summary>System.Drawing.Bitmap → SKBitmap (sahne arka planı için).</summary>
-    private static SkiaSharp.SKBitmap ToSkBitmap(System.Drawing.Bitmap bmp)
+    private void OnRegionHotkey()
     {
-        var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height),
-            System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        try
+        // Alt+Shift bırakılmadan S tekrar basılırsa Windows yine WM_HOTKEY gönderir.
+        if (_captureInProgress && Settings.RegionHotkey.Key.Equals("S", StringComparison.OrdinalIgnoreCase))
         {
-            var info = new SkiaSharp.SKImageInfo(bmp.Width, bmp.Height, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Premul);
-            var sk = new SkiaSharp.SKBitmap(info);
-            unsafe
-            {
-                Buffer.MemoryCopy((void*)data.Scan0, (void*)sk.GetPixels(), sk.ByteCount, data.Stride * bmp.Height);
-            }
-            return sk;
+            Windows.OfType<CaptureOverlayWindow>().FirstOrDefault(w => w.IsActive)?.TryEnterFreeMode();
+            return;
         }
-        finally { bmp.UnlockBits(data); }
+        OnCaptureRegion();
     }
 
     private void OnCaptureRegion() => OpenCaptureOverlay(ScreenForge.Windows.CaptureMode.Region);
@@ -254,12 +263,12 @@ public partial class App : Application
             // Serbest mod doğrudan açıldığında tam masaüstü BitBlt + BitmapSource kopyasına gerek yok.
             var full = mode == ScreenForge.Windows.CaptureMode.Free
                 ? null
-                : Capture.ScreenCapture.CaptureVirtualScreen(Settings.ShowCursor);
+                : Capture.ScreenCapture.CaptureVirtualScreen(bounds, Settings.ShowCursor);
             var overlay = new ScreenForge.Windows.CaptureOverlayWindow(full, bounds, Settings, mode);
             // Serbest sahne oturum boyunca bellekte kalır (Esc sonrası korunur).
             overlay.FreeSceneProvider = () => _freeScene;
             overlay.FreeSceneSink = s => _freeScene = s;
-            overlay.Closed += (_, _) => { full?.Dispose(); _captureInProgress = false; };
+            overlay.Closed += (_, _) => _captureInProgress = false;
             overlay.Show();
             overlay.Activate();
         }
@@ -279,8 +288,9 @@ public partial class App : Application
         {
             byte[] bytes;
             string mime = "image/png";
-            using (var full = Capture.ScreenCapture.CaptureVirtualScreen(Settings.ShowCursor))
-            using (var sk = ToSkBitmap(full))
+            var bounds = Capture.ScreenCapture.VirtualScreenBounds;
+            var full = Capture.ScreenCapture.CaptureVirtualScreen(bounds, Settings.ShowCursor);
+            using (var sk = Capture.ScreenCapture.Crop(full, new Rectangle(0, 0, bounds.Width, bounds.Height)))
             {
                 var upload = await Task.Run(() => Editor.ImageExporter.EncodeForUpload(sk)).ConfigureAwait(true);
                 bytes = upload.Bytes;

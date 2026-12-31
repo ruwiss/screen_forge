@@ -1,5 +1,6 @@
 using System.Drawing;
-using System.Drawing.Imaging;
+using System.Numerics;
+using SkiaSharp;
 using System.Runtime.InteropServices;
 using System.Windows.Media.Imaging;
 
@@ -18,6 +19,20 @@ public static class ScreenCapture
     [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
     [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr hdcDest, int x, int y, int w, int h, IntPtr hdcSrc, int x1, int y1, int rop);
+
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr source);
+    [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateDIBSection(IntPtr dc, ref BitmapInfoHeader info, uint usage, out IntPtr bits, IntPtr section, uint offset);
+    [DllImport("gdi32.dll")] private static extern bool GdiFlush();
+
+    // BI_RGB, 32 bit. Renk tablosu yok, diğer BITMAPINFOHEADER alanları sıfır.
+    [StructLayout(LayoutKind.Sequential, Size = 40)]
+    private struct BitmapInfoHeader
+    {
+        public int Size, Width, Height;
+        public ushort Planes, BitCount;
+    }
 
     [DllImport("user32.dll")] private static extern bool GetCursorInfo(ref CURSORINFO pci);
     [DllImport("user32.dll")] private static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO piconinfo);
@@ -48,30 +63,54 @@ public static class ScreenCapture
         GetSystemMetrics(SM_CXVIRTUALSCREEN),
         GetSystemMetrics(SM_CYVIRTUALSCREEN));
 
-    /// <summary>Tüm ekranların birleşik görüntüsünü yakalar.</summary>
-    public static Bitmap CaptureVirtualScreen(bool includeCursor)
+    // Aynı görüntü hem seçim arka planı hem de düzenleyicinin piksel kaynağı.
+    public static BitmapSource CaptureVirtualScreen(Rectangle bounds, bool includeCursor)
     {
-        var bounds = VirtualScreenBounds;
-        var bmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
-        using (var g = Graphics.FromImage(bmp))
+        int stride = checked(bounds.Width * 4);
+        int bytes = checked(stride * bounds.Height);
+        var info = new BitmapInfoHeader
         {
-            IntPtr desktop = GetDesktopWindow();
-            IntPtr hdcSrc = GetWindowDC(desktop);
-            IntPtr hdcDest = g.GetHdc();
-            try
-            {
-                BitBlt(hdcDest, 0, 0, bounds.Width, bounds.Height, hdcSrc, bounds.X, bounds.Y, SRCCOPY);
-            }
-            finally
-            {
-                g.ReleaseHdc(hdcDest);
-                ReleaseDC(desktop, hdcSrc);
-            }
-
-            if (includeCursor)
-                DrawCursor(g, bounds);
+            Size = Marshal.SizeOf<BitmapInfoHeader>(), Width = bounds.Width,
+            Height = -bounds.Height, // ilk satır üstte
+            Planes = 1, BitCount = 32,
+        };
+        var desktop = GetDesktopWindow();
+        var source = GetWindowDC(desktop);
+        IntPtr dc = IntPtr.Zero, bitmap = IntPtr.Zero, previous = IntPtr.Zero;
+        try
+        {
+            if (source == IntPtr.Zero || (dc = CreateCompatibleDC(source)) == IntPtr.Zero)
+                throw new InvalidOperationException("Ekran okunamadı.");
+            bitmap = CreateDIBSection(source, ref info, 0, out var pixels, IntPtr.Zero, 0);
+            if (bitmap == IntPtr.Zero || (previous = SelectObject(dc, bitmap)) == IntPtr.Zero)
+                throw new InvalidOperationException("Ekran görüntüsü için bellek ayrılamadı.");
+            if (!BitBlt(dc, 0, 0, bounds.Width, bounds.Height, source, bounds.X, bounds.Y, SRCCOPY))
+                throw new InvalidOperationException("Ekran görüntüsü alınamadı.");
+            if (includeCursor) DrawCursor(dc, bounds);
+            GdiFlush();
+            MakeOpaque(pixels, bytes / 4);
+            var image = BitmapSource.Create(bounds.Width, bounds.Height, 96, 96,
+                System.Windows.Media.PixelFormats.Pbgra32, null, pixels, bytes, stride);
+            image.Freeze();
+            return image;
         }
-        return bmp;
+        finally
+        {
+            if (previous != IntPtr.Zero) SelectObject(dc, previous);
+            if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+            if (dc != IntPtr.Zero) DeleteDC(dc);
+            if (source != IntPtr.Zero) ReleaseDC(desktop, source);
+        }
+    }
+
+    // GDI'nin kullanılmayan dördüncü baytı monitöre ve imlece göre değişebilir.
+    private static unsafe void MakeOpaque(IntPtr address, int count)
+    {
+        var pixels = new Span<uint>((void*)address, count);
+        var blocks = MemoryMarshal.Cast<uint, Vector<uint>>(pixels);
+        var alpha = new Vector<uint>(0xFF000000);
+        for (int i = 0; i < blocks.Length; i++) blocks[i] |= alpha;
+        for (int i = blocks.Length * Vector<uint>.Count; i < count; i++) pixels[i] |= 0xFF000000;
     }
 
     internal static bool TryGetCursorPosition(out int x, out int y)
@@ -87,6 +126,13 @@ public static class ScreenCapture
 
     internal static void DrawCursor(Graphics g, Rectangle bounds)
     {
+        var hdc = g.GetHdc();
+        try { DrawCursor(hdc, bounds); }
+        finally { g.ReleaseHdc(hdc); }
+    }
+
+    private static void DrawCursor(IntPtr hdc, Rectangle bounds)
+    {
         var ci = new CURSORINFO { cbSize = Marshal.SizeOf<CURSORINFO>() };
         if (!GetCursorInfo(ref ci) || ci.flags != CURSOR_SHOWING) return;
 
@@ -100,43 +146,30 @@ public static class ScreenCapture
             if (icon.hbmColor != IntPtr.Zero) DeleteObject(icon.hbmColor);
             if (icon.hbmMask != IntPtr.Zero) DeleteObject(icon.hbmMask);
 
-            IntPtr hdc = g.GetHdc();
-            try { DrawIconEx(hdc, x, y, hIcon, 0, 0, 0, IntPtr.Zero, DI_NORMAL); }
-            finally { g.ReleaseHdc(hdc); }
+            DrawIconEx(hdc, x, y, hIcon, 0, 0, 0, IntPtr.Zero, DI_NORMAL);
         }
         catch { /* imleç çizilemezse yut */ }
         finally { DestroyIcon(hIcon); }
     }
 
-    /// <summary>Verilen fiziksel-piksel dikdörtgenini sanal ekran bitmap'inden kırpar.</summary>
-    public static Bitmap Crop(Bitmap source, Rectangle region)
+    /// <summary>Seçilen pikselleri ara bitmap oluşturmadan Skia tuvaline aktarır.</summary>
+    public static SKBitmap Crop(BitmapSource source, Rectangle region)
     {
-        region.Intersect(new Rectangle(0, 0, source.Width, source.Height));
+        region.Intersect(new Rectangle(0, 0, source.PixelWidth, source.PixelHeight));
+        // Monitör sınırında yuvarlama boş bir kesişim üretebilir.
         if (region.Width <= 0 || region.Height <= 0)
             region = new Rectangle(0, 0, 1, 1);
-        var dst = new Bitmap(region.Width, region.Height, PixelFormat.Format32bppArgb);
-        using var g = Graphics.FromImage(dst);
-        g.DrawImage(source, new Rectangle(0, 0, region.Width, region.Height), region, GraphicsUnit.Pixel);
-        return dst;
-    }
-
-    /// <summary>System.Drawing.Bitmap → WPF BitmapSource (UI'da göstermek için).</summary>
-    public static BitmapSource ToBitmapSource(Bitmap bmp)
-    {
-        var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height),
-            ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        var result = new SKBitmap(region.Width, region.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
         try
         {
-            var bs = BitmapSource.Create(
-                bmp.Width, bmp.Height, 96, 96,
-                System.Windows.Media.PixelFormats.Bgra32, null,
-                data.Scan0, data.Stride * bmp.Height, data.Stride);
-            bs.Freeze();
-            return bs;
+            source.CopyPixels(new System.Windows.Int32Rect(region.X, region.Y, region.Width, region.Height),
+                result.GetPixels(), result.ByteCount, result.RowBytes);
+            return result;
         }
-        finally
+        catch
         {
-            bmp.UnlockBits(data);
+            result.Dispose();
+            throw;
         }
     }
 }

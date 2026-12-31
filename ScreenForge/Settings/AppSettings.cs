@@ -16,6 +16,7 @@ public sealed class AppSettings
     public bool AutoCopyLinkAfterUpload { get; set; } = true;
     public bool AutoCloseUploadWindow { get; set; } = false;
     public bool LaunchAtStartup { get; set; } = true;
+    public bool GameModeEnabled { get; set; }
 
     // ---- Klavye kısayolları ----
     public HotkeyConfig RegionHotkey { get; set; } = AltShift("S");

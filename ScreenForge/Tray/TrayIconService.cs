@@ -1,8 +1,5 @@
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Interop;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
+using ScreenForge.Settings;
 using H.NotifyIcon;
 
 namespace ScreenForge.Tray;
@@ -27,23 +24,49 @@ public sealed class TrayIconService : IDisposable
     public event Action? UpdateRequested;
     public Func<string?>? GetAvailableUpdate { get; set; }
     public event Action<bool>? PresenterEnabledChanged;
-    public Func<bool>? GetPresenterEnabled { get; set; }
+    public event Action<bool>? GameModeChanged;
     public event Action<bool>? SubtitleEnabledChanged;
-    public Func<bool>? GetSubtitleEnabled { get; set; }
+    private readonly TrayMenu _menu = new();
 
-    public TrayIconService()
+    public TrayIconService(AppSettings settings)
     {
         _icon = new TaskbarIcon
         {
             ToolTipText = "ScreenForge",
             Icon = LoadIconNative(),
+            NoLeftClickDelay = true,
+            ContextMenu = _menu,
+            LeftClickCommand = new RelayCommandLite(() => CaptureRegionRequested?.Invoke()),
         };
 
-        _icon.ContextMenu = BuildMenu();
-        // Sol tık: bölge yakalama
-        _icon.LeftClickCommand = new RelayCommandLite(() => CaptureRegionRequested?.Invoke());
+        _menu.RegionCapture.Click += (_, _) => CaptureRegionRequested?.Invoke();
+        _menu.FullCapture.Click += (_, _) => CaptureFullScreenRequested?.Invoke();
+        _menu.FreeCanvas.Click += (_, _) => CollageRequested?.Invoke();
+        _menu.Picker.Click += (_, _) => ColorPickerRequested?.Invoke();
+        _menu.Upload.Click += (_, _) => TrayUploadRequested?.Invoke();
+        _menu.Translate.Click += (_, _) => QuickTranslateRequested?.Invoke();
+        _menu.BackgroundEdit.Click += (_, _) => BackgroundEditRequested?.Invoke();
+        _menu.GameMode.Click += (_, _) =>
+        {
+            GameModeChanged?.Invoke(_menu.GameMode.IsChecked);
+            UpdateTooltip();
+        };
+        _menu.Presenter.Click += (_, _) => PresenterEnabledChanged?.Invoke(_menu.Presenter.IsChecked);
+        _menu.Subtitle.Click += (_, _) => SubtitleEnabledChanged?.Invoke(_menu.Subtitle.IsChecked);
+        _menu.Preferences.Click += (_, _) => SettingsRequested?.Invoke();
+        _menu.About.Click += (_, _) => AboutRequested?.Invoke();
+        _menu.Exit.Click += (_, _) => ExitRequested?.Invoke();
+        _menu.Update.Click += (_, _) => UpdateRequested?.Invoke();
+        _menu.Opened += (_, _) => _menu.Refresh(settings, GetAvailableUpdate?.Invoke());
+        _menu.Refresh(settings, null);
+        UpdateTooltip();
         _icon.ForceCreate();
     }
+
+    private void UpdateTooltip() =>
+        _icon.ToolTipText = _menu.GameMode.IsChecked ? "ScreenForge · Oyun modu açık" : "ScreenForge";
+
+    public void SetSubtitleChecked(bool on) => _menu.Subtitle.IsChecked = on;
 
     private static System.Drawing.Icon LoadIconNative()
     {
@@ -51,166 +74,6 @@ public sealed class TrayIconService : IDisposable
         var sri = Application.GetResourceStream(uri);
         return new System.Drawing.Icon(sri!.Stream, new System.Drawing.Size(256, 256));
     }
-
-    private ContextMenu BuildMenu()
-    {
-        var menu = new ContextMenu();
-
-        menu.Items.Add(MenuItem("Bölge Yakala", () => CaptureRegionRequested?.Invoke(), 0xE7A8, isDefault: true));
-        menu.Items.Add(MenuItem("Tam Ekran Yakala", () => CaptureFullScreenRequested?.Invoke(), 0xE740));
-        menu.Items.Add(MenuItem("Serbest / Yerleştirme", () => CollageRequested?.Invoke(), 0xE8B9));
-        menu.Items.Add(MenuItem("Renk Seçici", () => ColorPickerRequested?.Invoke(), 0xE790));
-        menu.Items.Add(MenuItem("Yükleme Yap", () => TrayUploadRequested?.Invoke(), 0xE898));
-        menu.Items.Add(MenuItem("Hızlı Çeviri", () => QuickTranslateRequested?.Invoke(), 0xE8C1));
-        menu.Items.Add(MenuItem("Arka planını kaldır", () => BackgroundEditRequested?.Invoke(), 0xE91B));
-        menu.Items.Add(new Separator());
-        menu.Items.Add(PresenterToggle());
-        menu.Items.Add(SubtitleToggle());
-        menu.Items.Add(new Separator());
-        menu.Items.Add(MenuItem("Ayarlar", () => SettingsRequested?.Invoke(), 0xE713));
-        menu.Items.Add(MenuItem("Hakkında", () => AboutRequested?.Invoke(), 0xE946));
-        menu.Items.Add(new Separator());
-        menu.Items.Add(MenuItem("Çıkış", () => ExitRequested?.Invoke(), 0xE711));
-
-        menu.Opened += (_, _) =>
-        {
-            SyncUpdateItem(menu);
-            foreach (var item in menu.Items.OfType<MenuItem>())
-            {
-                if (item.Tag as string == "presenter")
-                    PaintToggle(item, "Sunum araçları", GetPresenterEnabled?.Invoke() ?? true);
-                if (item.Tag as string == "subtitle")
-                    PaintToggle(item, "Canlı altyazı", GetSubtitleEnabled?.Invoke() ?? false);
-            }
-        };
-        return menu;
-    }
-
-    private MenuItem PresenterToggle()
-    {
-        var item = new MenuItem
-        {
-            Header = "Sunum araçları",
-            Icon = Glyph(0xE70F),
-            Tag = "presenter",
-        };
-        PaintToggle(item, "Sunum araçları", GetPresenterEnabled?.Invoke() ?? true);
-        item.Click += (_, _) =>
-        {
-            bool next = !(GetPresenterEnabled?.Invoke() ?? true);
-            PresenterEnabledChanged?.Invoke(next);
-            PaintToggle(item, "Sunum araçları", next);
-        };
-        return item;
-    }
-
-    private MenuItem SubtitleToggle()
-    {
-        var item = new MenuItem
-        {
-            Header = "Canlı altyazı",
-            Icon = Glyph(0xE7F0),
-            Tag = "subtitle",
-        };
-        PaintToggle(item, "Canlı altyazı", GetSubtitleEnabled?.Invoke() ?? false);
-        item.Click += (_, _) =>
-        {
-            bool next = !(GetSubtitleEnabled?.Invoke() ?? false);
-            SubtitleEnabledChanged?.Invoke(next);
-            PaintToggle(item, "Canlı altyazı", next);
-        };
-        return item;
-    }
-
-    public void SetSubtitleChecked(bool on)
-    {
-        if (_icon.ContextMenu?.Items.OfType<MenuItem>().FirstOrDefault(i => i.Tag as string == "subtitle") is { } item)
-            PaintToggle(item, "Canlı altyazı", on);
-    }
-
-    private MenuItem? _updateItem;
-    private Separator? _updateSep;
-    private static readonly SolidColorBrush UpdateBrush = CreateUpdateBrush();
-
-    private static SolidColorBrush CreateUpdateBrush()
-    {
-        var brush = new SolidColorBrush(Color.FromRgb(0xEA, 0x6F, 0x12));
-        brush.Freeze();
-        return brush;
-    }
-
-    private void SyncUpdateItem(ContextMenu menu)
-    {
-        string? version = GetAvailableUpdate?.Invoke();
-        if (string.IsNullOrWhiteSpace(version))
-        {
-            if (_updateItem != null)
-                menu.Items.Remove(_updateItem);
-            if (_updateSep != null)
-                menu.Items.Remove(_updateSep);
-            return;
-        }
-
-        string label = $"Güncelleme mevcut ({version})";
-        if (_updateItem == null)
-        {
-            _updateItem = new MenuItem
-            {
-                Header = UpdateHeader(label),
-                Icon = Glyph(0xE896, UpdateBrush),
-                FontWeight = FontWeights.SemiBold,
-                Foreground = UpdateBrush,
-                Tag = "update",
-            };
-            _updateItem.Click += (_, _) => UpdateRequested?.Invoke();
-            _updateSep = new Separator();
-        }
-        else if (_updateItem.Header is TextBlock block)
-        {
-            block.Text = label;
-        }
-
-        if (!menu.Items.Contains(_updateItem))
-        {
-            menu.Items.Insert(0, _updateItem);
-            menu.Items.Insert(1, _updateSep);
-        }
-    }
-
-    private static TextBlock UpdateHeader(string label) => new()
-    {
-        Text = label,
-        Foreground = UpdateBrush,
-        FontWeight = FontWeights.SemiBold,
-    };
-
-    private static MenuItem MenuItem(string header, Action action, int glyph, bool isDefault = false)
-    {
-        var item = new MenuItem
-        {
-            Header = header,
-            Icon = Glyph(glyph),
-            FontWeight = isDefault ? FontWeights.SemiBold : FontWeights.Normal,
-        };
-        item.Click += (_, _) => action();
-        return item;
-    }
-
-    private static void PaintToggle(MenuItem item, string title, bool on)
-    {
-        item.Header = on ? title + "  ✓" : title;
-    }
-
-    private static TextBlock Glyph(int code, Brush? foreground = null) => new()
-    {
-        Text = char.ConvertFromUtf32(code),
-        FontFamily = new System.Windows.Media.FontFamily("Segoe MDL2 Assets"),
-        FontSize = 13,
-        Width = 16,
-        Foreground = foreground ?? new SolidColorBrush(Color.FromRgb(0x8A, 0x93, 0xA6)),
-        TextAlignment = TextAlignment.Center,
-        VerticalAlignment = VerticalAlignment.Center,
-    };
 
     /// <summary>Tepsi balonu / kısa bildirim.</summary>
     public void ShowMessage(string title, string message)

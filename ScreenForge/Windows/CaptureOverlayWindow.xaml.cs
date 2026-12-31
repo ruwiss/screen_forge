@@ -19,6 +19,7 @@ using ScreenForge.Search;
 using ScreenForge.Upload;
 using WpfPoint = System.Windows.Point;
 using WpfRect = System.Windows.Rect;
+using TextBoxBase = System.Windows.Controls.Primitives.TextBoxBase;
 
 namespace ScreenForge.Windows;
 
@@ -56,8 +57,7 @@ public partial class CaptureOverlayWindow : Window
     private enum Phase { Select, Edit }
     private enum PendingFreeExportAction { Copy, Save, Upload }
 
-    private Bitmap? _screenshot;
-    private bool _ownsScreenshot;
+    private BitmapSource? _screenshot;
     private readonly Rectangle _virtualBounds;
     private Rectangle _windowBounds;
     private Rectangle[] _monitorBounds;
@@ -124,7 +124,8 @@ public partial class CaptureOverlayWindow : Window
     private WpfPoint _toolbarPos;      // kullanıcının seçtiği konum
     private bool _translateViewOpen;
     private bool _translateBusy;
-    private bool _panelsPosQueued;
+    private bool _selectionFrameQueued;
+    private WpfRect _pendingSelection;
     private int _lastSizeW = int.MinValue, _lastSizeH = int.MinValue;
     private double _pixelScaleX = 1, _pixelScaleY = 1;
     /// <summary>
@@ -144,7 +145,7 @@ public partial class CaptureOverlayWindow : Window
 
     private static System.Windows.Input.Cursor RegionCursor => WhiteCrossCursor.Instance;
 
-    public CaptureOverlayWindow(Bitmap? screenshot, Rectangle virtualBounds, AppSettings settings, CaptureMode mode = CaptureMode.Region)
+    public CaptureOverlayWindow(BitmapSource? screenshot, Rectangle virtualBounds, AppSettings settings, CaptureMode mode = CaptureMode.Region)
     {
         InitializeComponent();
         // Dokunmatik basılı tutma, sürüklemeyi sağ tık sanıp seçimi yutabiliyor.
@@ -162,12 +163,13 @@ public partial class CaptureOverlayWindow : Window
         var foreground = GetForegroundWindow();
         _foregroundWindowAtOpen = foreground == IntPtr.Zero ? IntPtr.Zero : GetAncestor(foreground, GA_ROOT);
         if (screenshot != null && mode != CaptureMode.Free)
-            ScreenImage.Source = ScreenCapture.ToBitmapSource(screenshot);
+            ScreenImage.Source = screenshot;
 
         Loaded += OnLoaded;
         SourceInitialized += OnSourceInitialized;
         Closed += (_, _) =>
         {
+            CancelSelectionFrame();
             _translateCts?.Cancel();
             _translateCts?.Dispose();
             _translateCts = null;
@@ -184,12 +186,7 @@ public partial class CaptureOverlayWindow : Window
             DetachSceneEvents(_scene);
             if (_mode != CaptureMode.Free)
                 _scene?.DisposeBackground();
-            if (_ownsScreenshot)
-            {
-                _screenshot?.Dispose();
-                _screenshot = null;
-                _ownsScreenshot = false;
-            }
+            _screenshot = null;
             _scene = null;
             _canvas = null;
         };
@@ -503,7 +500,6 @@ public partial class CaptureOverlayWindow : Window
         ScreenImage.Width = ActualWidth;
         ScreenImage.Height = ActualHeight;
         CachePixelScale();
-        UpdateDimRects(WpfRect.Empty);
         BuildModeBar();
         ApplyMode();
         EnsureForeground();
@@ -538,8 +534,15 @@ public partial class CaptureOverlayWindow : Window
         });
         sp.Children.Add(new TextBlock { Text = label, Margin = new Thickness(7, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, FontSize = 13, Foreground = System.Windows.Media.Brushes.White });
         btn.Content = sp;
-        btn.Click += (_, _) => { _mode = mode; _toolbarMoved = false; ApplyMode(); };
+        btn.Click += (_, _) => SwitchMode(mode);
         ModeStack.Children.Add(btn);
+    }
+
+    private void SwitchMode(CaptureMode mode)
+    {
+        _mode = mode;
+        _toolbarMoved = false;
+        ApplyMode();
     }
 
     private void ApplyMode()
@@ -565,7 +568,7 @@ public partial class CaptureOverlayWindow : Window
             SetOverlayWindowBounds(_virtualBounds);
             HintText.Text = "Tam ekran — düzenlemeye başlayın";
             _selDip = new WpfRect(0, 0, ActualWidth, ActualHeight);
-            _pixelRegion = new Rectangle(0, 0, _screenshot!.Width, _screenshot.Height);
+            _pixelRegion = new Rectangle(0, 0, _screenshot!.PixelWidth, _screenshot.PixelHeight);
             EnterEditPhase(useScreenshotBackground: true);
         }
         else if (_mode == CaptureMode.Free)
@@ -585,7 +588,7 @@ public partial class CaptureOverlayWindow : Window
             EnsureScreenshotLoaded();
             ScreenImage.Visibility = Visibility.Visible;
             SetOverlayWindowBounds(_virtualBounds);
-            HintText.Text = "Alan seçmek için sürükleyin";
+            HintText.Text = "Alan seçmek için sürükleyin  ·  S ile serbest tuvale geçin";
             Cursor = RegionCursor;
             ActionBar.Visibility = Visibility.Collapsed;
             ModeBar.Visibility = Visibility.Visible;
@@ -760,12 +763,13 @@ public partial class CaptureOverlayWindow : Window
         if (_phase == Phase.Select || _pendingNewSelection)
         {
             HideSelectChrome();
-            UpdateSelectionVisual(MakeRect(_start, pos));
+            QueueSelectionFrame(MakeRect(_start, pos));
         }
     }
 
     private void OnMouseUp(object sender, MouseButtonEventArgs e)
     {
+        CancelSelectionFrame();
         // Çeviri kapatma tıklamasının MouseUp'ı seçim/edit'e sızmasın
         if (_suspendCaptureInput)
         {
@@ -912,8 +916,7 @@ public partial class CaptureOverlayWindow : Window
             case 7: b = p.Y; l = p.X; break; // BL
         }
         _selDip = new WpfRect(Math.Min(l, r), Math.Min(t, b), Math.Abs(r - l), Math.Abs(b - t));
-        UpdateSelectionVisual(_selDip);
-        QueuePositionPanels();
+        QueueSelectionFrame(_selDip);
     }
 
     private void OnPreviewSelectionMoveDown(object sender, MouseButtonEventArgs e)
@@ -970,11 +973,12 @@ public partial class CaptureOverlayWindow : Window
         double maxX = Math.Max(0, ActualWidth - _selDip.Width);
         double maxY = Math.Max(0, ActualHeight - _selDip.Height);
         _selDip = new WpfRect(Math.Clamp(nx, 0, maxX), Math.Clamp(ny, 0, maxY), _selDip.Width, _selDip.Height);
-        UpdateSelectionVisual(_selDip);
+        QueueSelectionFrame(_selDip);
     }
 
     private void FinishSelectionMove()
     {
+        CancelSelectionFrame();
         bool pending = _selMovePending;
         bool moving = _selMoving;
         bool ctrlClick = _selMoveCtrlClick;
@@ -1051,13 +1055,12 @@ public partial class CaptureOverlayWindow : Window
 
     private void RebuildEditForNewRegion()
     {
+        SizeBadge.Visibility = Visibility.Collapsed;
         DetachSceneEvents(_scene);
         if (_mode != CaptureMode.Free)
             _scene?.DisposeBackground();
         EnsureScreenshotLoaded();
-        using var cropped = ScreenCapture.Crop(_screenshot!, _pixelRegion);
-        var newScene = new Scene { Background = ToSkBitmap(cropped) };
-        _scene = newScene;
+        _scene = new Scene { Background = ScreenCapture.Crop(_screenshot!, _pixelRegion) };
         AttachSceneEvents(_scene, syncPlaceholder: false);
         _canvas = new InteractiveCanvas(_scene, _settings.ToolStyles) { Layout = LayoutMode.OneToOne };
         WireCanvasEvents(_canvas);
@@ -1092,26 +1095,20 @@ public partial class CaptureOverlayWindow : Window
     {
         double w = ActualWidth, h = ActualHeight;
         if (hole.IsEmpty || hole.Width <= 0 || hole.Height <= 0)
+            hole = new WpfRect(0, h, 0, 0);
+
+        // RenderTransform ölçüm ve yerleşim turu başlatmaz.
+        SetPanel(DimTop, 0, 0, w, hole.Top);
+        SetPanel(DimBottom, 0, hole.Bottom, w, h - hole.Bottom);
+        SetPanel(DimLeft, 0, hole.Top, hole.Left, hole.Height);
+        SetPanel(DimRight, hole.Right, hole.Top, w - hole.Right, hole.Height);
+
+        static void SetPanel(UIElement panel, double x, double y, double width, double height)
         {
-            DimTop.Width = w; DimTop.Height = h;
-            Canvas.SetLeft(DimTop, 0); Canvas.SetTop(DimTop, 0);
-            DimBottom.Height = 0; DimLeft.Width = 0; DimRight.Width = 0;
-            return;
+            if (panel.RenderTransform is not MatrixTransform { IsFrozen: false } transform)
+                panel.RenderTransform = transform = new MatrixTransform();
+            transform.Matrix = new Matrix(Math.Max(0, width), 0, 0, Math.Max(0, height), x, y);
         }
-        // Top
-        DimTop.Width = w; DimTop.Height = Math.Max(0, hole.Y);
-        Canvas.SetLeft(DimTop, 0); Canvas.SetTop(DimTop, 0);
-        // Bottom
-        double botY = hole.Y + hole.Height;
-        DimBottom.Width = w; DimBottom.Height = Math.Max(0, h - botY);
-        Canvas.SetLeft(DimBottom, 0); Canvas.SetTop(DimBottom, botY);
-        // Left
-        DimLeft.Width = Math.Max(0, hole.X); DimLeft.Height = hole.Height;
-        Canvas.SetLeft(DimLeft, 0); Canvas.SetTop(DimLeft, hole.Y);
-        // Right
-        double rightX = hole.X + hole.Width;
-        DimRight.Width = Math.Max(0, w - rightX); DimRight.Height = hole.Height;
-        Canvas.SetLeft(DimRight, rightX); Canvas.SetTop(DimRight, hole.Y);
     }
 
     private void HideSelectChrome()
@@ -1130,8 +1127,27 @@ public partial class CaptureOverlayWindow : Window
         Dispatcher.BeginInvoke(() => PositionTopBars(), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
-    private void UpdateSelectionVisual(WpfRect rect)
+    // Fare bir kare içinde birçok konum bildirebilir. Yalnız sonuncusunu çiz.
+    // MouseUp seçim koordinatlarını doğrudan işler, bekleyen çizimi iptal eder.
+    private void QueueSelectionFrame(WpfRect rect)
     {
+        _pendingSelection = rect;
+        if (_selectionFrameQueued) return;
+        _selectionFrameQueued = true;
+        CompositionTarget.Rendering += DrawSelectionFrame;
+    }
+
+    private void CancelSelectionFrame()
+    {
+        if (!_selectionFrameQueued) return;
+        CompositionTarget.Rendering -= DrawSelectionFrame;
+        _selectionFrameQueued = false;
+    }
+
+    private void DrawSelectionFrame(object? sender, EventArgs e)
+    {
+        CancelSelectionFrame();
+        var rect = _pendingSelection;
         UpdateDimRects(rect);
         SelectionBorder.Visibility = Visibility.Visible;
         SelectionBorder.Opacity = 1.0;
@@ -1162,21 +1178,16 @@ public partial class CaptureOverlayWindow : Window
 
     private void EnsureScreenshotLoaded()
     {
-        if (_screenshot == null)
-        {
-            _screenshot = ScreenCapture.CaptureVirtualScreen(_settings.ShowCursor);
-            _ownsScreenshot = true;
-        }
-        if (ScreenImage.Source == null)
-            ScreenImage.Source = ScreenCapture.ToBitmapSource(_screenshot);
+        _screenshot ??= ScreenCapture.CaptureVirtualScreen(_virtualBounds, _settings.ShowCursor);
+        ScreenImage.Source ??= _screenshot;
     }
 
     private void CachePixelScale()
     {
         if (ActualWidth > 0 && ActualHeight > 0 && _screenshot != null)
         {
-            _pixelScaleX = _screenshot.Width / ActualWidth;
-            _pixelScaleY = _screenshot.Height / ActualHeight;
+            _pixelScaleX = _screenshot.PixelWidth / ActualWidth;
+            _pixelScaleY = _screenshot.PixelHeight / ActualHeight;
         }
     }
 
@@ -1194,7 +1205,7 @@ public partial class CaptureOverlayWindow : Window
         var r = new Rectangle(
             (int)Math.Round(rect.X * sx), (int)Math.Round(rect.Y * sy),
             (int)Math.Round(rect.Width * sx), (int)Math.Round(rect.Height * sy));
-        r.Intersect(new Rectangle(0, 0, _screenshot.Width, _screenshot.Height));
+        r.Intersect(new Rectangle(0, 0, _screenshot.PixelWidth, _screenshot.PixelHeight));
         return r;
     }
 
@@ -1246,8 +1257,7 @@ public partial class CaptureOverlayWindow : Window
         else
         {
             EnsureScreenshotLoaded();
-            using var cropped = ScreenCapture.Crop(_screenshot!, _pixelRegion);
-            _scene = new Scene { Background = ToSkBitmap(cropped) };
+            _scene = new Scene { Background = ScreenCapture.Crop(_screenshot!, _pixelRegion) };
         }
         AttachSceneEvents(_scene, syncPlaceholder: free);
 
@@ -1476,20 +1486,6 @@ public partial class CaptureOverlayWindow : Window
         SyncPlaceholder();
         BuildOptionBar();
         PositionPanels();
-    }
-
-    private static SKBitmap ToSkBitmap(Bitmap bmp)
-    {
-        var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height),
-            System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        try
-        {
-            var info = new SKImageInfo(bmp.Width, bmp.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
-            var sk = new SKBitmap(info);
-            unsafe { Buffer.MemoryCopy((void*)data.Scan0, (void*)sk.GetPixels(), sk.ByteCount, data.Stride * bmp.Height); }
-            return sk;
-        }
-        finally { bmp.UnlockBits(data); }
     }
 
     // ---- Araç şeridi (dikey, sadece araçlar) ----
@@ -2095,6 +2091,7 @@ public partial class CaptureOverlayWindow : Window
 
     private void SuppressRegionSelectionChrome()
     {
+        CancelSelectionFrame();
         _selResizing = false;
         _selResizeEdge = -1;
         _dragging = false;
@@ -2241,10 +2238,9 @@ public partial class CaptureOverlayWindow : Window
         if (_screenshot == null)
             throw new InvalidOperationException("Ekran görüntüsü hazır değil.");
         if (_mode == CaptureMode.FullScreen)
-            region = new Rectangle(0, 0, _screenshot.Width, _screenshot.Height);
+            region = new Rectangle(0, 0, _screenshot.PixelWidth, _screenshot.PixelHeight);
 
-        using var cropped = ScreenCapture.Crop(_screenshot, region);
-        var sk = ToSkBitmap(cropped);
+        var sk = ScreenCapture.Crop(_screenshot, region);
 
         // Aşırı büyük (multi-monitor tam ekran vb.): Google limitine yaklaştır
         int maxEdge = Math.Max(sk.Width, sk.Height);
@@ -3421,18 +3417,6 @@ public partial class CaptureOverlayWindow : Window
         return (SceneScaleX, SceneScaleY);
     }
 
-    private void QueuePositionPanels()
-    {
-        if (_panelsPosQueued) return;
-        _panelsPosQueued = true;
-        Dispatcher.BeginInvoke(() =>
-        {
-            _panelsPosQueued = false;
-            if (IsVisible) PositionPanels();
-        }, System.Windows.Threading.DispatcherPriority.Render);
-    }
-
-    // ---- Panel konumlandırma ----
     // ===================== Hover etiket =====================
     private void SetHoverHint(string? text)
     {
@@ -4651,6 +4635,18 @@ public partial class CaptureOverlayWindow : Window
     }
 
     // ===================== Klavye =====================
+    private bool IsTextInputActive => _textEditing || Keyboard.FocusedElement is TextBoxBase;
+
+    internal bool TryEnterFreeMode()
+    {
+        if (_mode != CaptureMode.Region || _phase != Phase.Select || _dragging ||
+            IsTextInputActive || _translateViewOpen || _suspendCaptureInput)
+            return false;
+
+        SwitchMode(CaptureMode.Free);
+        return true;
+    }
+
     private void OnKeyDown(object sender, KeyEventArgs e)
     {
         bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
@@ -4675,8 +4671,18 @@ public partial class CaptureOverlayWindow : Window
             return;
         }
 
-        // Inline metin düzenleme açıkken: kısayolları TextBox'a bırak (Esc PreviewKeyDown'da ele alınır).
-        if (_textEditing) return;
+        // Metin, renk kodu vb. girişlerinde harfleri düzenleyiciye bırak.
+        if (IsTextInputActive) return;
+
+        if (e.Key == Key.S && Keyboard.Modifiers == ModifierKeys.None)
+        {
+            if (e.IsRepeat) { e.Handled = true; return; }
+            if (TryEnterFreeMode())
+            {
+                e.Handled = true;
+                return;
+            }
+        }
 
         if (_canvas?.IsSceneCropping == true) { e.Handled = true; return; }
 

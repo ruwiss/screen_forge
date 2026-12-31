@@ -6,6 +6,15 @@
         Topmost="True" WindowStartupLocation="Manual"
          UseLayoutRounding="True">
     <Window.Resources>
+        <!-- Birim kareleri yalnız çizim sırasında ölçekle. DPI yuvarlaması yüzünden
+             1 DIP'in örneğin 0,8 DIP'e inmemesi gerekiyor. -->
+        <Style x:Key="DimPanel" TargetType="Rectangle">
+            <Setter Property="Fill" Value="#7A000000"/>
+            <Setter Property="Width" Value="1"/>
+            <Setter Property="Height" Value="1"/>
+            <Setter Property="UseLayoutRounding" Value="False"/>
+            <Setter Property="IsHitTestVisible" Value="False"/>
+        </Style>
         <Style x:Key="TranslateChromeButton" TargetType="Button">
             <Setter Property="Height" Value="40"/>
             <Setter Property="MinWidth" Value="148"/>
@@ -40,10 +49,10 @@
                RenderOptions.BitmapScalingMode="LowQuality" />
 
         <!-- Karartma — 4 dikdörtgen (CombinedGeometry yerine performanslı) -->
-        <Rectangle x:Name="DimTop"    Fill="#7A000000" />
-        <Rectangle x:Name="DimBottom" Fill="#7A000000" />
-        <Rectangle x:Name="DimLeft"   Fill="#7A000000" />
-        <Rectangle x:Name="DimRight"  Fill="#7A000000" />
+        <Rectangle x:Name="DimTop" Style="{StaticResource DimPanel}"/>
+        <Rectangle x:Name="DimBottom" Style="{StaticResource DimPanel}"/>
+        <Rectangle x:Name="DimLeft" Style="{StaticResource DimPanel}"/>
+        <Rectangle x:Name="DimRight" Style="{StaticResource DimPanel}"/>
 
         <!-- Düzenleme tuvali (Faz 2'de InteractiveCanvas eklenir) -->
         <Border x:Name="EditHost" Visibility="Collapsed" />
